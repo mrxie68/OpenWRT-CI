@@ -71,10 +71,10 @@ env:
 jobs:
   core:
     name: ${{inputs.WRT_SOURCE}}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Projects
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Initialization Environment
         env:
@@ -134,7 +134,7 @@ jobs:
       - name: Check Caches
         id: check-cache
         if: env.WRT_TEST != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           key: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}-${{env.WRT_HASH}}
           restore-keys: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}
@@ -334,7 +334,7 @@ jobs:
           fi
 
       - name: Upload Firmware to Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{env.WRT_CONFIG}}-${{env.WRT_DATE}}
           path: ./wrt/upload/*.*
@@ -342,7 +342,7 @@ jobs:
 
       - name: Release Firmware
         if: env.WRT_TEST != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}-${{env.WRT_BRANCH}}-${{env.WRT_DATE}}
           files: ./wrt/upload/*.*
@@ -371,7 +371,7 @@ jobs:
 
       - name: Send Build Email
         if: env.WRT_TEST != 'true' && env.MAIL_SERVER != '' && env.MAIL_USERNAME != '' && env.MAIL_PASSWORD != '' && env.MAIL_TO != ''
-        uses: dawidd6/action-send-mail@v6
+        uses: dawidd6/action-send-mail@v25
         with:
           server_address: ${{env.MAIL_SERVER}}
           server_port: 465

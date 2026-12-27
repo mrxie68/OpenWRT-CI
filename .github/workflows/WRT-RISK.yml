@@ -33,7 +33,7 @@ permissions:
 jobs:
   risk:
     name: ${{inputs.SOURCE}} ${{inputs.BRANCH}}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       WRT_SOURCE: ${{inputs.SOURCE}}
       WRT_BRANCH: ${{inputs.BRANCH}}
@@ -41,7 +41,7 @@ jobs:
       WRT_REPO: https://github.com/${{inputs.SOURCE}}.git
     steps:
       - name: Checkout Projects
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Clone Upstream
         run: |
@@ -60,7 +60,7 @@ jobs:
           cat "$GITHUB_WORKSPACE/risk-report.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Risk Report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Risk-${{inputs.CONFIG}}-${{env.WRT_HASH}}
           path: risk-report.txt
