@@ -286,6 +286,18 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Cache HomeLab OS Dependencies
+        if: env.WRT_TEST != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.local/share/pnpm/store
+          key: homelab-os-${{ hashFiles('Patches/homelab-os-openwrt.patch', 'Scripts/BuildHomeLabOS.sh') }}
+          restore-keys: |
+            homelab-os-
+
       - name: Build HomeLab OS
         if: env.WRT_TEST != 'true'
         run: |

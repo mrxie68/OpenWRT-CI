@@ -157,20 +157,87 @@ fi
 # =========================
 mkdir -p ./package/base-files/files/etc/sysctl.d/
 cat <<EOF > ./package/base-files/files/etc/sysctl.d/99-performance.conf
-net.core.default_qdisc=fq
+net.core.default_qdisc=fq_codel
 net.ipv4.tcp_congestion_control=bbr
-vm.swappiness=60
+net.ipv4.tcp_fastopen=3
+net.core.rmem_max=7500000
+net.core.wmem_max=7500000
+vm.swappiness=10
 EOF
+
+IS_QCA_NSS=0
+if [[ "${WRT_TARGET^^}" == *"QUALCOMMAX"* ]]; then
+    IS_QCA_NSS=1
+fi
 
 cat <<EOF > ./package/base-files/files/etc/uci-defaults/98-performance-tuning
 #!/bin/sh
-# 多核设备开启 packet steering，提升高并发转发时的 CPU 利用率。
-uci -q set network.globals.packet_steering='1'
-uci -q commit network
+# 非高通 NSS 平台开启 packet steering；高通 NSS 平台由 qca-nss-ecm 接管，保持关闭避免包乱序与冲突。
+if [ "$IS_QCA_NSS" -eq 0 ]; then
+    uci -q set network.globals.packet_steering='1'
+    uci -q commit network
+fi
 
 # 保持系统日志缓冲适中，减少常驻内存占用。
 uci -q set system.@system[0].log_size='64'
 uci -q commit system
+
+# 扩大 dnsmasq 缓存，提升多设备重复域名解析响应速度。
+uci -q set dhcp.@dnsmasq[0].cachesize='2000'
+uci -q commit dhcp
+
+# 启用 irqbalance，避免 eMMC/外设中断长期集中在 CPU0。
+if uci -q get irqbalance.irqbalance >/dev/null 2>&1; then
+    uci -q set irqbalance.irqbalance.enabled='1'
+    uci -q commit irqbalance
+fi
+
+# 无板载 WiFi 的高通低发热方案将 NSS 频率设为 high，降低转发延迟。
+if [ "$IS_QCA_NSS" -eq 1 ] && [ "$IS_WIFI_NO" -eq 1 ] && uci -q get nss_freq.settings >/dev/null 2>&1; then
+    uci -q set nss_freq.settings.level='high'
+    uci -q commit nss_freq
+fi
+
+# 提高 uhttpd 网络超时，防止 LuCI 保留配置刷机打包较慢时提前超时。
+if uci -q get uhttpd.main >/dev/null 2>&1; then
+    uci -q set uhttpd.main.network_timeout='120'
+    uci -q commit uhttpd
+fi
+
+# 精简 OpenClash 刷机备份清单，避免把旧 UI、缓存与过时备份核打包进 sysupgrade.tgz。
+if [ -f /lib/upgrade/keep.d/luci-app-openclash ]; then
+    cat <<'OCKEEP' > /lib/upgrade/keep.d/luci-app-openclash
+/etc/openclash/config/
+/etc/openclash/custom/
+/etc/openclash/core/clash_meta
+/etc/openclash/GeoIP.dat
+/etc/openclash/GeoSite.dat
+/etc/openclash/Country.mmdb
+OCKEEP
+fi
 exit 0
 EOF
 chmod +x ./package/base-files/files/etc/uci-defaults/98-performance-tuning
+
+# =========================
+# 修复 eMMC 保留配置刷机 (sysupgrade) 丢盘问题
+# emmc_copy_config 写裸块设备未 fsync/sync，do_stage2 随后 reboot -f 易导致配置备份未落盘而损坏。
+# =========================
+for EMMC_SH in $(find ./package/base-files ./target/linux -type f -name "emmc.sh" 2>/dev/null); do
+    if grep -q 'emmc_copy_config()' "$EMMC_SH"; then
+        sed -i 's|dd if="\$UPGRADE_BACKUP" of="\$EMMC_DATA_DEV" bs=512|dd if="$UPGRADE_BACKUP" of="$EMMC_DATA_DEV" bs=512 conv=fsync|g' "$EMMC_SH"
+        sed -i 's|dd if="\$UPGRADE_BACKUP" of="\$EMMC_ROOT_DEV" bs=512 seek=\$EMMC_ROOTFS_BLOCKS|dd if="$UPGRADE_BACKUP" of="$EMMC_ROOT_DEV" bs=512 seek=$EMMC_ROOTFS_BLOCKS conv=fsync|g' "$EMMC_SH"
+        sed -i 's|dd if="\$UPGRADE_BACKUP" of="\$EMMC_KERN_DEV" bs=512 seek=\$EMMC_KERNEL_BLOCKS|dd if="$UPGRADE_BACKUP" of="$EMMC_KERN_DEV" bs=512 seek=$EMMC_KERNEL_BLOCKS conv=fsync|g' "$EMMC_SH"
+        if ! grep -A 10 'emmc_copy_config()' "$EMMC_SH" | grep -q '^\s*sync'; then
+            sed -i '/emmc_copy_config()/,/^}/ s|^}$|\tsync\n}|' "$EMMC_SH"
+        fi
+        echo "Patched eMMC sysupgrade fsync/sync in $EMMC_SH"
+    fi
+done
+
+for STAGE2_SH in $(find ./package/base-files -type f -name "do_stage2" 2>/dev/null); do
+    if ! grep -q '^\s*sync' "$STAGE2_SH"; then
+        sed -i '/umount -a/i sync' "$STAGE2_SH"
+        echo "Patched pre-reboot sync in $STAGE2_SH"
+    fi
+done
