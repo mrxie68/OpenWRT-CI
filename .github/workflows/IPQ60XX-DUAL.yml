@@ -1,0 +1,65 @@
+# 双固件并行自动编译：一次同时编译 NSS 版 (VIKINGYFY) + 官方纯净版 (immortalwrt/master)
+name: IPQ60XX-DUAL
+
+on:
+  # 自动编译：当 Auto-Clean 运行完成后自动并行编译两份固件
+  workflow_run:
+    workflows: ["Auto-Clean"]
+    types:
+      - completed
+  # 手动一键双编
+  workflow_dispatch:
+    inputs:
+      OFFICIAL_COMMIT:
+        description: '可选：锁定官方 immortalwrt/master 的指定 commit SHA（留空则编译最新 master）'
+        required: false
+        type: string
+      PACKAGE:
+        description: '手动调整插件包，多个请用\n符号隔开。'
+        required: false
+        type: string
+      TEST:
+        description: '仅输出两份配置文件，不编译固件。'
+        default: 'false'
+        required: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ${{github.workflow}}-${{github.ref}}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    name: ${{matrix.CONFIG}}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - CONFIG: IPQ60XX-WIFI-NO
+            SOURCE: VIKINGYFY/immortalwrt
+            BRANCH: main
+          - CONFIG: IPQ60XX-OFFICIAL-WIFI-NO
+            SOURCE: immortalwrt/immortalwrt
+            BRANCH: master
+
+    uses: ./.github/workflows/WRT-CORE.yml
+    secrets: inherit
+    with:
+      WRT_CONFIG: ${{matrix.CONFIG}}
+      WRT_THEME: argon
+      WRT_NAME: OWRT
+      WRT_SSID: OWRT
+      WRT_WORD: password
+      WRT_IP: 10.10.10.1
+      WRT_PW: 无
+      WRT_REPO: https://github.com/${{matrix.SOURCE}}.git
+      WRT_BRANCH: ${{matrix.BRANCH}}
+      WRT_COMMIT: ${{matrix.CONFIG == 'IPQ60XX-OFFICIAL-WIFI-NO' && inputs.OFFICIAL_COMMIT || ''}}
+      WRT_SOURCE: ${{matrix.SOURCE}}
+      WRT_PACKAGE: ${{inputs.PACKAGE}}
+      WRT_TEST: ${{inputs.TEST}}
