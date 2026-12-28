@@ -273,6 +273,24 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Go for HomeLab OS
+        if: env.WRT_TEST != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Setup Node for HomeLab OS
+        if: env.WRT_TEST != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build HomeLab OS
+        if: env.WRT_TEST != 'true'
+        run: |
+          $GITHUB_WORKSPACE/Scripts/BuildHomeLabOS.sh
+
       - name: Download Packages
         if: env.WRT_TEST != 'true'
         run: |

@@ -1,0 +1,1958 @@
+diff --git a/agent/agent.go b/agent/agent.go
+index 6250be2..aa0ad19 100644
+--- a/agent/agent.go
++++ b/agent/agent.go
+@@ -256,7 +256,15 @@ type prevPortState struct {
+ func NewAgent(cfg Config) *Agent {
+ 	dockerTransport := &http.Transport{
+ 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+-			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", cfg.DockerSocket)
++			d := &net.Dialer{Timeout: 2 * time.Second}
++			sock := strings.TrimSpace(cfg.DockerSocket)
++			if strings.HasPrefix(sock, "tcp://") {
++				return d.DialContext(ctx, "tcp", strings.TrimPrefix(sock, "tcp://"))
++			}
++			if strings.HasPrefix(sock, "http://") {
++				return d.DialContext(ctx, "tcp", strings.TrimPrefix(sock, "http://"))
++			}
++			return d.DialContext(ctx, "unix", sock)
+ 		},
+ 	}
+ 	site := config.Load(cfg.DataDir)
+diff --git a/agent/collect_clients.go b/agent/collect_clients.go
+index 8621513..7e3e11e 100644
+--- a/agent/collect_clients.go
++++ b/agent/collect_clients.go
+@@ -382,14 +382,30 @@ func buildClientsAndIPv4Maps(
+ 			c.UplinkNode = ap.UplinkNode
+ 			c.Band = ap.Band
+ 			c.SSID = ap.SSID
+-			c.SignalDbm = ap.SignalDbm
+-			c.SNR = ap.SNR
+-			c.LinkSpeedMbps = ap.LinkSpeedMbps
+-			c.RxMbps = ap.RxMbps
+-			c.TxMbps = ap.TxMbps
+-			c.TotalRxGB = ap.TotalRxGB
+-			c.TotalTxGB = ap.TotalTxGB
+-			c.UptimeSec = ap.UptimeSec
++			if ap.SignalDbm != 0 {
++				c.SignalDbm = ap.SignalDbm
++			}
++			if ap.SNR != 0 {
++				c.SNR = ap.SNR
++			}
++			if ap.LinkSpeedMbps > 0 {
++				c.LinkSpeedMbps = ap.LinkSpeedMbps
++			}
++			if ap.RxMbps > 0 {
++				c.RxMbps = ap.RxMbps
++			}
++			if ap.TxMbps > 0 {
++				c.TxMbps = ap.TxMbps
++			}
++			if ap.TotalRxGB > 0 {
++				c.TotalRxGB = ap.TotalRxGB
++			}
++			if ap.TotalTxGB > 0 {
++				c.TotalTxGB = ap.TotalTxGB
++			}
++			if ap.UptimeSec > 0 {
++				c.UptimeSec = ap.UptimeSec
++			}
+ 			if ap.Online {
+ 				c.Online = true
+ 			} else if !neighReachable[mac] && c.Conns == 0 {
+diff --git a/agent/collect_host.go b/agent/collect_host.go
+index 1bf6994..35b248a 100644
+--- a/agent/collect_host.go
++++ b/agent/collect_host.go
+@@ -216,20 +216,32 @@ func readCPUTempCPtr(zoneGlob string) *float64 {
+ 	if err != nil {
+ 		return nil
+ 	}
++	var fallbackZone string
+ 	for _, z := range zones {
+-		if readTrim(filepath.Join(z, "type")) != "x86_pkg_temp" {
+-			continue
++		zType := readTrim(filepath.Join(z, "type"))
++		if zType == "x86_pkg_temp" {
++			tBytes, err := os.ReadFile(filepath.Join(z, "temp"))
++			if err != nil {
++				continue
++			}
++			milli, err := strconv.ParseFloat(strings.TrimSpace(string(tBytes)), 64)
++			if err != nil || milli <= 0 {
++				continue
++			}
++			v := round1(milli / 1000.0)
++			return &v
+ 		}
+-		tBytes, err := os.ReadFile(filepath.Join(z, "temp"))
+-		if err != nil {
+-			continue
++		if fallbackZone == "" && (zType == "cpu-thermal" || zType == "cpu_thermal") {
++			fallbackZone = z
+ 		}
+-		milli, err := strconv.ParseFloat(strings.TrimSpace(string(tBytes)), 64)
+-		if err != nil || milli <= 0 {
+-			continue
++	}
++	if fallbackZone != "" {
++		if tBytes, err := os.ReadFile(filepath.Join(fallbackZone, "temp")); err == nil {
++			if milli, err := strconv.ParseFloat(strings.TrimSpace(string(tBytes)), 64); err == nil && milli > 0 {
++				v := round1(milli / 1000.0)
++				return &v
++			}
+ 		}
+-		v := round1(milli / 1000.0)
+-		return &v
+ 	}
+ 	return nil
+ }
+diff --git a/agent/collect_ports.go b/agent/collect_ports.go
+index a2bba44..e82959e 100644
+--- a/agent/collect_ports.go
++++ b/agent/collect_ports.go
+@@ -1,7 +1,6 @@
+ package main
+ 
+ import (
+-	"fmt"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+@@ -25,10 +24,20 @@ type rawPortRead struct {
+ }
+ 
+ func readSysfsPorts() ([]rawPortRead, map[string]bool) {
+-	reads := make([]rawPortRead, 0, 6)
+-	present := make(map[string]bool, 6)
+-	for i := 0; i < 6; i++ {
+-		name := fmt.Sprintf("eth%d", i)
++	candidates := []string{"eth0", "eth1", "eth2", "eth3", "eth4", "eth5"}
++	hasEth := false
++	for _, name := range candidates {
++		if _, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
++			hasEth = true
++			break
++		}
++	}
++	if !hasEth {
++		candidates = []string{"wan", "lan1", "lan2", "lan3", "lan4"}
++	}
++	reads := make([]rawPortRead, 0, len(candidates))
++	present := make(map[string]bool, len(candidates))
++	for _, name := range candidates {
+ 		base := filepath.Join("/sys/class/net", name)
+ 		if _, err := os.Stat(base); err != nil {
+ 			continue
+@@ -81,7 +90,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+ 			delete(a.rates.prevPortSamples, k)
+ 		}
+ 	}
+-	if !present["eth0"] {
++	if !present["eth0"] && !present["wan"] {
+ 		a.rates.wanRatePending = true
+ 	}
+ 	for _, rd := range reads {
+@@ -92,7 +101,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+ 		if linkUp {
+ 			if prev, ok := a.rates.prevPortSamples[rd.name]; ok {
+ 				dt := rd.sampleAt.Sub(prev.ts).Seconds()
+-				if rd.name == "eth0" {
++				if rd.name == "eth0" || rd.name == "wan" {
+ 					if dt > 0.2 && prev.rxValid && prev.txValid && rd.rxOK && rd.txOK {
+ 						nextRates := appendRate(a.rates.wanRates, rd.sampleAt, dt, rd.txB, rd.rxB, prev.txB, prev.rxB)
+ 						a.rates.wanRates = nextRates
+@@ -115,7 +124,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+ 					rxMbps = round3(float64(rxDelta) * 8.0 / 1e6 / dt)
+ 					txMbps = round3(float64(txDelta) * 8.0 / 1e6 / dt)
+ 				}
+-			} else if rd.name == "eth0" {
++			} else if rd.name == "eth0" || rd.name == "wan" {
+ 				// First sample after startup, disconnect, or vanish establishes baseline only.
+ 				a.rates.wanRatePending = true
+ 			}
+@@ -133,7 +142,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+ 		} else {
+ 			// Link down: drop baseline so no rates are reported while down and reconnection re-baselines cleanly
+ 			delete(a.rates.prevPortSamples, rd.name)
+-			if rd.name == "eth0" {
++			if rd.name == "eth0" || rd.name == "wan" {
+ 				a.rates.wanRatePending = true
+ 			}
+ 		}
+diff --git a/agent/collect_zte_ap.go b/agent/collect_zte_ap.go
+new file mode 100644
+index 0000000..106c57c
+--- /dev/null
++++ b/agent/collect_zte_ap.go
+@@ -0,0 +1,355 @@
++package main
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/xml"
++	"io"
++	"log"
++	"net"
++	"net/http"
++	"net/http/cookiejar"
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++)
++
++var zteTokenRe = regexp.MustCompile(`<ajax_response_xml_root>([^<]+)</ajax_response_xml_root>`)
++
++type zteLoginResp struct {
++	SessToken        string `json:"sess_token"`
++	LoginNeedRefresh bool   `json:"login_need_refresh"`
++	LockingTime      int    `json:"lockingTime"`
++	PromptMsg        string `json:"promptMsg"`
++}
++
++type zteXMLRoot struct {
++	Clients struct {
++		Instances []struct {
++			Nodes []struct {
++				XMLName xml.Name
++				Text    string `xml:",chardata"`
++			} `xml:",any"`
++		} `xml:"Instance"`
++	} `xml:"OBJ_CLIENTS_ID"`
++}
++
++func (a *Agent) startZTEAPPoller() {
++	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("ZTE_AP_URL")), "/")
++	user := strings.TrimSpace(os.Getenv("ZTE_AP_USER"))
++	pass := os.Getenv("ZTE_AP_PASS")
++	nodeID := strings.TrimSpace(os.Getenv("ZTE_AP_NODE"))
++	if baseURL == "" || pass == "" {
++		return
++	}
++	if user == "" {
++		user = "admin"
++	}
++	if nodeID == "" {
++		nodeID = "ap-zte"
++	}
++	log.Printf("zte-ap: starting 2.4G/5G wireless poller for %s (node=%s)", baseURL, nodeID)
++	a.startWorker(func() {
++		defer recoverTask("zte_ap_poller")
++		if err := a.pollZTEAPOnce(a.agentBaseContext(), baseURL, user, pass, nodeID); err != nil {
++			log.Printf("zte-ap: initial poll failed: %v", err)
++		}
++		ticker := time.NewTicker(25 * time.Second)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-a.agentBaseContext().Done():
++				return
++			case <-ticker.C:
++				if err := a.pollZTEAPOnce(a.agentBaseContext(), baseURL, user, pass, nodeID); err != nil {
++					log.Printf("zte-ap: poll failed: %v", err)
++				}
++			}
++		}
++	})
++}
++
++func (a *Agent) pollZTEAPOnce(ctx context.Context, baseURL, user, pass, nodeID string) error {
++	jar, _ := cookiejar.New(nil)
++	client := &http.Client{
++		Jar:     jar,
++		Timeout: 8 * time.Second,
++	}
++	var sidCookie string
++
++	readBody := func(req *http.Request) ([]byte, error) {
++		if sidCookie != "" {
++			req.Header.Set("Cookie", sidCookie)
++		}
++		if req.Header.Get("Referer") == "" {
++			req.Header.Set("Referer", baseURL+"/")
++		}
++		resp, err := client.Do(req.WithContext(ctx))
++		if err != nil {
++			return nil, err
++		}
++		defer resp.Body.Close()
++		for _, sc := range resp.Header.Values("Set-Cookie") {
++			if idx := strings.IndexByte(sc, ';'); idx > 0 {
++				kv := strings.TrimSpace(sc[:idx])
++				if strings.HasPrefix(kv, "SID=") {
++					sidCookie = kv
++				}
++			}
++		}
++		return io.ReadAll(io.LimitReader(resp.Body, 512*1024))
++	}
++
++	// 1. Entry -> sess_token
++	r1, _ := http.NewRequest(http.MethodGet, baseURL+"/?_type=loginData&_tag=login_entry", nil)
++	b1, err := readBody(r1)
++	if err != nil {
++		return err
++	}
++	var entry zteLoginResp
++	if err := json.Unmarshal(b1, &entry); err != nil {
++		return err
++	}
++	if entry.LockingTime > 0 {
++		log.Printf("zte-ap: router locked for %ds, skipping poll", entry.LockingTime)
++		return nil
++	}
++
++	// 2. Token XML
++	r2, _ := http.NewRequest(http.MethodGet, baseURL+"/?_type=loginData&_tag=login_token", nil)
++	b2, err := readBody(r2)
++	if err != nil {
++		return err
++	}
++	m := zteTokenRe.FindSubmatch(b2)
++	if m == nil {
++		log.Printf("zte-ap: token regex mismatch (body len=%d)", len(b2))
++		return nil
++	}
++	token := strings.TrimSpace(string(m[1]))
++
++	// 3. Login with sha256(pass + token) + _sessionTOKEN
++	sum := sha256.Sum256([]byte(pass + token))
++	rawForm := "Username=" + url.QueryEscape(user) +
++		"&Password=" + url.QueryEscape(hex.EncodeToString(sum[:])) +
++		"&action=login&Frm_Logintoken=&captchaCode=&_sessionTOKEN=" + url.QueryEscape(entry.SessToken)
++	r3, _ := http.NewRequest(http.MethodPost, baseURL+"/?_type=loginData&_tag=login_entry", strings.NewReader(rawForm))
++	r3.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
++	r3.Header.Set("Referer", baseURL+"/")
++	b3, err := readBody(r3)
++	if err != nil {
++		return err
++	}
++	var loginRes zteLoginResp
++	if err := json.Unmarshal(b3, &loginRes); err != nil {
++		return err
++	}
++	if !loginRes.LoginNeedRefresh {
++		log.Printf("zte-ap: login did not succeed (locking=%d)", loginRes.LockingTime)
++		return nil
++	}
++	sessAfter := loginRes.SessToken
++	if sessAfter == "" {
++		sessAfter = entry.SessToken
++	}
++
++	// Always logout cleanly so browser admin sessions stay free
++	defer func() {
++		loForm := url.Values{}
++		loForm.Set("IF_LogOff", "1")
++		loForm.Set("_sessionTOKEN", sessAfter)
++		loReq, _ := http.NewRequest(http.MethodPost, baseURL+"/?_type=loginData&_tag=logout_entry", strings.NewReader(loForm.Encode()))
++		loReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		_, _ = readBody(loReq)
++	}()
++
++	// Check if router returned HTML or XML declaration that Go strict XML parser dislikes
++	r4, _ := http.NewRequest(http.MethodGet, baseURL+"/?_type=vueData&_tag=vue_client_data", nil)
++	b4, err := readBody(r4)
++	if err != nil {
++		log.Printf("zte-ap: fetch vue_client_data error: %v", err)
++		return err
++	}
++	var parsed zteXMLRoot
++	if err := xml.Unmarshal(b4, &parsed); err != nil {
++		log.Printf("zte-ap: xml unmarshal error: %v (head=%.120s)", err, string(b4))
++		return err
++	}
++	if len(parsed.Clients.Instances) == 0 {
++		log.Printf("zte-ap: 0 client instances parsed (body len=%d, head=%.120s)", len(b4), string(b4))
++		return nil
++	}
++
++	probes := parseInfraProbes(os.Getenv("HOMELAB_INFRA_PROBES"))
++	probeByIP := make(map[string]infraProbeSpec, len(probes))
++	for _, p := range probes {
++		if p.IP != "" {
++			probeByIP[p.IP] = p
++		}
++	}
++	apLabel := strings.TrimSpace(os.Getenv("ZTE_AP_LABEL"))
++	if apLabel == "" {
++		if site := activeSite(); site != nil {
++			for _, ap := range site.APNodes {
++				if ap.ID == nodeID && strings.TrimSpace(ap.Name) != "" {
++					apLabel = strings.TrimSpace(ap.Name)
++					break
++				}
++			}
++		}
++	}
++	if apLabel == "" {
++		apLabel = "ZTE AP"
++	}
++
++	next := make(map[string]apClientInfo, len(parsed.Clients.Instances)+len(probes)+2)
++	count5g, count24g := 0, 0
++	for _, inst := range parsed.Clients.Instances {
++		kv := make(map[string]string, 14)
++		for i := 0; i+1 < len(inst.Nodes); i += 2 {
++			if inst.Nodes[i].XMLName.Local == "ParaName" && inst.Nodes[i+1].XMLName.Local == "ParaValue" {
++				kv[strings.TrimSpace(inst.Nodes[i].Text)] = strings.TrimSpace(inst.Nodes[i+1].Text)
++			}
++		}
++		mac := strings.ToUpper(kv["MACAddress"])
++		if mac == "" {
++			continue
++		}
++		ip := kv["IPAddress"]
++		iface := strings.ToLower(kv["Interface"])
++		ifaceType := kv["InterfaceType"]
++
++		if ifaceType == "802.11" {
++			band := "2.4g"
++			ssid := apLabel + " 2.4G"
++			if strings.Contains(iface, "5g") {
++				band = "5g"
++				ssid = apLabel + " 5G"
++				count5g++
++			} else {
++				count24g++
++			}
++			durSec, _ := strconv.ParseInt(kv["OnlineDuration"], 10, 64)
++			// In bridge AP mode, ZTE vue_client_data reports UpRate/DownRate as 0 and inaccurate
++			// UpThroughput/DownThroughput; leave rates & totals to OpenWrt conntrack/mihomo.
++			next[mac] = apClientInfo{
++				Online:     true,
++				UplinkNode: nodeID,
++				Band:       band,
++				SSID:       ssid,
++				Ifname:     iface,
++				UptimeSec:  durSec,
++			}
++		} else if p, ok := probeByIP[ip]; ok && p.UplinkNode != "" {
++			next[mac] = apClientInfo{
++				Online:     true,
++				UplinkNode: p.UplinkNode,
++				Band:       "wired",
++				SSID:       p.SSID,
++				Ifname:     p.Ifname,
++				Hostname:   p.Hostname,
++			}
++		}
++	}
++
++	// Keep the polled AP itself marked online using its MAC from site.json.
++	if site := activeSite(); site != nil {
++		for _, ap := range site.APNodes {
++			if ap.ID == nodeID && strings.TrimSpace(ap.MAC) != "" {
++				next[strings.ToUpper(strings.TrimSpace(ap.MAC))] = apClientInfo{
++					Online:     true,
++					UplinkNode: "router",
++					Band:       "wired",
++					SSID:       ap.UplinkSSID,
++				}
++				break
++			}
++		}
++	}
++
++	// Probe configured static-IP wired infra servers via lightweight TCP check
++	// so idle ARP entries going STALE don't cause false online/offline flapping in /timeline.
++	for _, p := range probes {
++		if _, ok := next[p.MAC]; !ok && tcpAlive(p.Addr) {
++			next[p.MAC] = apClientInfo{
++				Online:     true,
++				UplinkNode: p.UplinkNode,
++				Band:       "wired",
++				SSID:       p.SSID,
++				Ifname:     p.Ifname,
++				Hostname:   p.Hostname,
++			}
++		}
++	}
++
++	a.wireless.mu.Lock()
++	a.wireless.apClients = next
++	a.wireless.mu.Unlock()
++	log.Printf("zte-ap: synced %d wireless clients (5G=%d, 2.4G=%d)", count5g+count24g, count5g, count24g)
++	return nil
++}
++
++type infraProbeSpec struct {
++	MAC        string
++	IP         string
++	Addr       string
++	UplinkNode string
++	SSID       string
++	Ifname     string
++	Hostname   string
++}
++
++// parseInfraProbes parses HOMELAB_INFRA_PROBES entries separated by ';'.
++// Entry format: MAC|IP:PORT|UPLINK_NODE|SSID|IFNAME|HOSTNAME
++func parseInfraProbes(raw string) []infraProbeSpec {
++	var out []infraProbeSpec
++	for _, item := range strings.Split(raw, ";") {
++		item = strings.TrimSpace(item)
++		if item == "" {
++			continue
++		}
++		parts := strings.Split(item, "|")
++		if len(parts) < 3 {
++			continue
++		}
++		mac := strings.ToUpper(strings.TrimSpace(parts[0]))
++		addr := strings.TrimSpace(parts[1])
++		ip := addr
++		if host, _, err := net.SplitHostPort(addr); err == nil {
++			ip = host
++		}
++		spec := infraProbeSpec{
++			MAC:        mac,
++			IP:         ip,
++			Addr:       addr,
++			UplinkNode: strings.TrimSpace(parts[2]),
++		}
++		if len(parts) > 3 {
++			spec.SSID = strings.TrimSpace(parts[3])
++		}
++		if len(parts) > 4 {
++			spec.Ifname = strings.TrimSpace(parts[4])
++		}
++		if len(parts) > 5 {
++			spec.Hostname = strings.TrimSpace(parts[5])
++		}
++		if spec.MAC != "" && spec.Addr != "" {
++			out = append(out, spec)
++		}
++	}
++	return out
++}
++
++func tcpAlive(addr string) bool {
++	conn, err := net.DialTimeout("tcp", addr, 800*time.Millisecond)
++	if err != nil {
++		return false
++	}
++	_ = conn.Close()
++	return true
++}
+diff --git a/agent/http_middleware.go b/agent/http_middleware.go
+index 09a6969..e98ddf8 100644
+--- a/agent/http_middleware.go
++++ b/agent/http_middleware.go
+@@ -243,7 +243,17 @@ func securityMiddleware(next http.Handler) http.Handler {
+ 			}
+ 			_, hasBearerAuth := auth.ExtractBearerToken(r)
+ 			nonBrowserBearer := origin == "" && secFetch == "" && hasBearerAuth
+-			sameOriginSSE := origin == "" && r.Method == http.MethodGet && secFetch == "same-origin"
++			refOrigin := ""
++			if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
++				if u, err := url.Parse(ref); err == nil && u.Scheme != "" && u.Host != "" {
++					refOrigin = u.Scheme + "://" + u.Host
++				}
++			}
++			// Over plain LAN HTTP (non-HTTPS), browsers omit Sec-Fetch-Site and Origin on EventSource GET requests,
++			// and privacy settings/extensions may also strip Referer. Since step 1 enforces LAN-only source IP and
++			// auth.Middleware enforces the HttpOnly session cookie, allow plain GET SSE when Origin is absent and
++			// Sec-Fetch-Site is not cross-site.
++			sameOriginSSE := origin == "" && r.Method == http.MethodGet && (secFetch == "" || secFetch == "same-origin" || (refOrigin != "" && isSameOrigin(refOrigin, r)))
+ 			if !nonBrowserBearer && !sameOriginSSE && !isSameOrigin(origin, r) {
+ 				writeAPIError(w, http.StatusForbidden, httpx.CodeForbidden, "cross-origin request blocked")
+ 				return
+diff --git a/agent/internal/gateway/direct_conntrack.go b/agent/internal/gateway/direct_conntrack.go
+index 313699b..5782a4c 100644
+--- a/agent/internal/gateway/direct_conntrack.go
++++ b/agent/internal/gateway/direct_conntrack.go
+@@ -102,9 +102,7 @@ func (t *DirectGatewayTracker) buildBypassedAddrMapsLocked(ipToMac map[string]st
+ 		ipAddrToStr[addr] = ipStr
+ 		mac := strings.ToUpper(strings.TrimSpace(rawMAC))
+ 		if mac != "" {
+-			if _, ok := t.BypassedMACs[mac]; ok {
+-				bypassedAddrToMAC[addr] = mac
+-			}
++			bypassedAddrToMAC[addr] = mac
+ 		}
+ 	}
+ 	return ipAddrToStr, bypassedAddrToMAC
+diff --git a/agent/internal/gateway/nikki_config.go b/agent/internal/gateway/nikki_config.go
+index 92d9222..c845c54 100644
+--- a/agent/internal/gateway/nikki_config.go
++++ b/agent/internal/gateway/nikki_config.go
+@@ -144,21 +144,34 @@ func RenderNikkiRules(origBytes []byte, rules []string, expectedVersion string)
+ 
+ func ReadNikkiMixedProxyURL() (*url.URL, error) {
+ 	port := "7890"
+-	if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "nikki.mixin.mixed_port"); err == nil {
+-		if p := strings.TrimSpace(string(b)); p != "" {
+-			port = p
+-		}
+-	}
+-	if pNum, err := strconv.Atoi(port); err != nil || pNum < 1 || pNum > 65535 {
+-		return nil, fmt.Errorf("invalid nikki mixed_port: %q", port)
+-	}
+ 	user := ""
+ 	pass := ""
+-	if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "nikki.@authentication[0].username"); err == nil {
+-		user = strings.TrimSpace(string(b))
++	if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "nikki.mixin.mixed_port"); err == nil && strings.TrimSpace(string(b)) != "" {
++		port = strings.TrimSpace(string(b))
++		if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "nikki.@authentication[0].username"); err == nil {
++			user = strings.TrimSpace(string(b))
++		}
++		if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "nikki.@authentication[0].password"); err == nil {
++			pass = strings.TrimSpace(string(b))
++		}
++	} else {
++		// OpenClash fallback: read mixed_port (or http_port) and authentication credentials from UCI
++		if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "openclash.config.mixed_port"); err == nil && strings.TrimSpace(string(b)) != "" {
++			port = strings.TrimSpace(string(b))
++		} else if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "openclash.config.http_port"); err == nil && strings.TrimSpace(string(b)) != "" {
++			port = strings.TrimSpace(string(b))
++		}
++		if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "openclash.@authentication[0].enabled"); err == nil && strings.TrimSpace(string(b)) == "1" {
++			if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "openclash.@authentication[0].username"); err == nil {
++				user = strings.TrimSpace(string(b))
++			}
++			if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "openclash.@authentication[0].password"); err == nil {
++				pass = strings.TrimSpace(string(b))
++			}
++		}
+ 	}
+-	if b, err := CmdOutputTimeout(3*time.Second, "uci", "-q", "get", "nikki.@authentication[0].password"); err == nil {
+-		pass = strings.TrimSpace(string(b))
++	if pNum, err := strconv.Atoi(port); err != nil || pNum < 1 || pNum > 65535 {
++		return nil, fmt.Errorf("invalid proxy mixed_port: %q", port)
+ 	}
+ 	u := &url.URL{
+ 		Scheme: "http",
+diff --git a/agent/internal/hardware/collect_storage.go b/agent/internal/hardware/collect_storage.go
+index 0863cb6..4bfc949 100644
+--- a/agent/internal/hardware/collect_storage.go
++++ b/agent/internal/hardware/collect_storage.go
+@@ -202,13 +202,20 @@ func buildDiskTargets(site *config.SiteConfig, nvmeTemp, sataTemp float64, sataS
+ 	ovlDev := site.OverlayBlockDevice()
+ 	priBase := config.BlockBaseName(priDev)
+ 	secBase := config.BlockBaseName(secDev)
+-	nvmeModel := readBlockModel(priBase, "NVMe SSD")
++	nvmeModel := readBlockModel(priBase, "eMMC Storage")
++	if strings.HasPrefix(priBase, "nvme") {
++		nvmeModel = readBlockModel(priBase, "NVMe SSD")
++	}
+ 	sataModel := readBlockModel(secBase, "SATA Drive")
+ 
+ 	var targets []diskTargetSpec
+ 	if priMount != "" {
++		priID := "nvme-docker"
++		if strings.HasPrefix(priBase, "mmcblk") {
++			priID = "emmc-data"
++		}
+ 		targets = append(targets, diskTargetSpec{
+-			id: "nvme-docker", name: stringOrDefault(site.StorageMounts.PrimaryLabel, "主应用数据盘"), model: nvmeModel,
++			id: priID, name: stringOrDefault(site.StorageMounts.PrimaryLabel, "主应用数据盘"), model: nvmeModel,
+ 			mount: priMount, dev: priDev, fs: stringOrDefault(site.StorageMounts.PrimaryFS, "ext4"),
+ 			role: site.StorageMounts.PrimaryRole, tempC: nvmeTemp, state: "active",
+ 		})
+@@ -221,8 +228,12 @@ func buildDiskTargets(site *config.SiteConfig, nvmeTemp, sataTemp float64, sataS
+ 		})
+ 	}
+ 	if ovlMount != "" {
++		ovlID := "nvme-overlay"
++		if strings.HasPrefix(priBase, "mmcblk") {
++			ovlID = "emmc-overlay"
++		}
+ 		targets = append(targets, diskTargetSpec{
+-			id: "nvme-overlay", name: stringOrDefault(site.StorageMounts.OverlayLabel, "系统 Overlay"), model: nvmeModel,
++			id: ovlID, name: stringOrDefault(site.StorageMounts.OverlayLabel, "系统 Overlay"), model: nvmeModel,
+ 			mount: ovlMount, dev: ovlDev, fs: stringOrDefault(site.StorageMounts.OverlayFS, "ext4"),
+ 			role: site.StorageMounts.OverlayRole, tempC: nvmeTemp, state: "active",
+ 		})
+diff --git a/agent/internal/policy/device_kernel.go b/agent/internal/policy/device_kernel.go
+index 0cd5ab6..6926d4c 100644
+--- a/agent/internal/policy/device_kernel.go
++++ b/agent/internal/policy/device_kernel.go
+@@ -5,6 +5,9 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"maps"
++	"net"
++	"os"
++	"os/exec"
+ 	"slices"
+ 	"strings"
+ 	"time"
+@@ -12,7 +15,10 @@ import (
+ 	"homelab-agent/internal/sysx"
+ )
+ 
+-const PolicyTable = "homelab_devices"
++const (
++	PolicyTable       = "homelab_devices"
++	PolicyBridgeTable = "homelab_devices_dl"
++)
+ 
+ // DeviceCommand executes a tc or nft command with optional stdin.
+ type DeviceCommand func(ctx context.Context, input, bin string, args ...string) (string, error)
+@@ -67,10 +73,145 @@ func DeviceRoot(out string, installedRouter bool) (bool, error) {
+ 	return false, fmt.Errorf("无法确认 br-lan 队列")
+ }
+ 
+-// Download reconciles the br-lan downstream HTB tree.
++func isTCUnavailableErr(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, exec.ErrNotFound) {
++		return true
++	}
++	msg := strings.ToLower(err.Error())
++	return strings.Contains(msg, "executable file not found") ||
++		strings.Contains(msg, "not found") ||
++		strings.Contains(msg, "no such file")
++}
++
++func brLANMAC() string {
++	if raw, err := os.ReadFile("/sys/class/net/br-lan/address"); err == nil {
++		if mac := NormalizeMAC(strings.TrimSpace(string(raw))); mac != "" {
++			return mac
++		}
++	}
++	if iface, err := net.InterfaceByName("br-lan"); err == nil && len(iface.HardwareAddr) == 6 {
++		return NormalizeMAC(iface.HardwareAddr.String())
++	}
++	return ""
++}
++
++// DeviceBridgeDownNFT renders the bridge nftables script for per-MAC downstream
++// rate limiting on routers without tc/cls_flower. Traffic not originating from
++// the router's br-lan MAC (LAN-to-LAN switched flows) and local/router-origin
++// addresses return immediately so only internet downloads are shaped.
++func DeviceBridgeDownNFT(down map[string]int, brMAC string) string {
++	head := "table bridge " + PolicyBridgeTable + "\ndelete table bridge " + PolicyBridgeTable + "\n"
++	if len(down) == 0 {
++		return head
++	}
++	var b strings.Builder
++	b.WriteString(head + "table bridge " + PolicyBridgeTable + " {\n")
++	b.WriteString(renderSet("capped_dl", false, slices.Sorted(maps.Keys(down))))
++	b.WriteString(" chain downlink {\n  type filter hook postrouting priority 0; policy accept;\n")
++	if mac := NormalizeMAC(brMAC); mac != "" {
++		fmt.Fprintf(&b, "  ether saddr != %s return\n", mac)
++	}
++	b.WriteString("  ether daddr != @capped_dl return\n")
++	b.WriteString("  ether type != { ip, ip6 } return\n")
++	b.WriteString("  udp sport { 67, 68, 546, 547 } return\n")
++	b.WriteString("  ip saddr { " + localIPv4CIDRs + " } return\n")
++	b.WriteString("  ip6 saddr { fc00::/7, fe80::/10, ff00::/8 } return\n")
++	for _, mac := range slices.Sorted(maps.Keys(down)) {
++		rate := int64(down[mac]) * 125000
++		fmt.Fprintf(&b, "  ether daddr %s limit rate over %d bytes/second burst %d bytes counter drop\n", mac, rate, max(int64(65536), rate/20))
++	}
++	b.WriteString(" }\n}\n")
++	return b.String()
++}
++
++// DownloadNFT applies and verifies bridge nftables downstream rate limits.
++func (run DeviceCommand) DownloadNFT(ctx context.Context, down map[string]int) error {
++	if _, err := run(ctx, DeviceBridgeDownNFT(down, brLANMAC()), "nft", "-f", "-"); err != nil {
++		return err
++	}
++	if len(down) == 0 {
++		tables, err := run(ctx, "", "nft", "list", "tables")
++		if err != nil {
++			return err
++		}
++		if strings.Contains(tables, "table bridge "+PolicyBridgeTable+"\n") {
++			return fmt.Errorf("下行策略表清除未确认")
++		}
++		return nil
++	}
++	return run.CheckDownloadNFT(ctx, down)
++}
++
++// CheckDownloadNFT verifies every configured downstream MAC cap exists in bridge nftables.
++func (run DeviceCommand) CheckDownloadNFT(ctx context.Context, down map[string]int) error {
++	table, err := run(ctx, "", "nft", "list", "table", "bridge", PolicyBridgeTable)
++	if err != nil {
++		return err
++	}
++	table = strings.ToUpper(table)
++	for mac := range down {
++		if !strings.Contains(table, "ETHER DADDR "+strings.ToUpper(mac)+" LIMIT RATE OVER ") {
++			return fmt.Errorf("下行规则回读失败")
++		}
++	}
++	return nil
++}
++
++// syncECMForPolicy coordinates Qualcomm NSS ECM hardware acceleration when present.
++// Active device policies pause ECM front-ends and defunct existing offloaded flows
++// for affected MACs so nftables shaping sees every packet; clearing all policies
++// automatically restores full NSS hardware acceleration.
++func syncECMForPolicy(prev, p DevicePlan, force, installedRouter bool) {
++	if !installedRouter {
++		return
++	}
++	const (
++		ecmV4Stop     = "/sys/kernel/debug/ecm/front_end_ipv4_stop"
++		ecmV6Stop     = "/sys/kernel/debug/ecm/front_end_ipv6_stop"
++		ecmDefunctMAC = "/proc/sys/net/ecm/defunct_by_mac"
++	)
++	if _, err := os.Stat(ecmV4Stop); err != nil {
++		return
++	}
++	active := len(p.Down)+len(p.Up)+len(p.Blocked) > 0
++	changed := force || !maps.Equal(p.Down, prev.Down) || !maps.Equal(p.Up, prev.Up) || !slices.Equal(p.Blocked, prev.Blocked)
++	val := "0\n"
++	if active {
++		val = "1\n"
++	}
++	_ = os.WriteFile(ecmV4Stop, []byte(val), 0o644)
++	_ = os.WriteFile(ecmV6Stop, []byte(val), 0o644)
++	if !active || !changed {
++		return
++	}
++	seen := map[string]struct{}{}
++	for mac := range p.Down {
++		seen[strings.ToLower(mac)] = struct{}{}
++	}
++	for mac := range p.Up {
++		seen[strings.ToLower(mac)] = struct{}{}
++	}
++	for _, mac := range p.Blocked {
++		seen[strings.ToLower(mac)] = struct{}{}
++	}
++	for mac := range seen {
++		if mac != "" {
++			_ = os.WriteFile(ecmDefunctMAC, []byte(mac+"\n"), 0o644)
++		}
++	}
++}
++
++// Download reconciles the br-lan downstream HTB tree, falling back to bridge
++// nftables shaping when tc is unavailable on the host.
+ func (run DeviceCommand) Download(ctx context.Context, down map[string]int, existing map[string]DevicePolicyRecord, installedRouter bool) error {
+ 	root, err := run(ctx, "", "tc", "qdisc", "show", "dev", "br-lan")
+ 	if err != nil {
++		if isTCUnavailableErr(err) {
++			return run.DownloadNFT(ctx, down)
++		}
+ 		return err
+ 	}
+ 	own, err := DeviceRoot(root, installedRouter)
+@@ -130,10 +271,14 @@ func (run DeviceCommand) Download(ctx context.Context, down map[string]int, exis
+ 	return errors.Join(err, delErr)
+ }
+ 
+-// CheckDownload verifies every configured downstream MAC filter is present in tc.
++// CheckDownload verifies every configured downstream MAC filter is present in tc
++// (or bridge nftables when tc is unavailable).
+ func (run DeviceCommand) CheckDownload(ctx context.Context, down map[string]int) error {
+ 	filters, err := run(ctx, "", "tc", "filter", "show", "dev", "br-lan", "parent", "6a10:")
+ 	if err != nil {
++		if isTCUnavailableErr(err) {
++			return run.CheckDownloadNFT(ctx, down)
++		}
+ 		return err
+ 	}
+ 	for mac := range down {
+@@ -248,5 +393,6 @@ func ApplyDevicePlan(
+ 	if err := errors.Join(upErr, downErr); err != nil {
+ 		return prev, err
+ 	}
++	syncECMForPolicy(prev, p, force, installedRouter)
+ 	return p, nil
+ }
+diff --git a/agent/main.go b/agent/main.go
+index 3e768a2..301f81b 100644
+--- a/agent/main.go
++++ b/agent/main.go
+@@ -192,6 +192,7 @@ func main() {
+ 		log.Fatalf("router resource protection: %v", err)
+ 	}
+ 	agent := NewAgent(cfg)
++	agent.startZTEAPPoller()
+ 	if installedRouter {
+ 		agent.startWorker(func() {
+ 			for agent.life.ctx.Err() == nil {
+diff --git a/agent/router_budget.go b/agent/router_budget.go
+index ab94754..30fb79b 100644
+--- a/agent/router_budget.go
++++ b/agent/router_budget.go
+@@ -101,7 +101,7 @@ func prepareRouter(cfg Config) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	if exe != "/usr/local/bin/homelab-agent" {
++	if exe != "/usr/local/bin/homelab-agent" && (cfg.DataDir == "" || !sameCleanPath(exe, filepath.Join(cfg.DataDir, "homelab-agent"))) {
+ 		return nil
+ 	}
+ 	site := activeSite()
+diff --git a/src/components/GenericRouterChassis.tsx b/src/components/GenericRouterChassis.tsx
+new file mode 100644
+index 0000000..4ac2de5
+--- /dev/null
++++ b/src/components/GenericRouterChassis.tsx
+@@ -0,0 +1,118 @@
++import type { EthernetPort } from "../types/network";
++import { PortSocketSvg } from "./v5/UniFiPrimitives";
++
++interface GenericRouterChassisProps {
++  model: string;
++  ports: EthernetPort[];
++  activePortId?: string;
++  onSelectPort: (id: string) => void;
++  online?: boolean;
++}
++
++export function GenericRouterChassis({
++  model,
++  ports,
++  activePortId,
++  onSelectPort,
++  online = true,
++}: GenericRouterChassisProps) {
++  const ordered = [...ports].sort((a, b) => {
++    const rank = (id: string) => {
++      const k = id.toLowerCase();
++      if (k === "wan" || k === "eth0") return 0;
++      if (k.startsWith("lan")) return 1 + (parseInt(k.slice(3), 10) || 0);
++      return 10;
++    };
++    return rank(a.id) - rank(b.id) || a.id.localeCompare(b.id);
++  });
++
++  const upCount = ordered.filter((p) => p.status !== "down").length;
++
++  return (
++    <div className="flex w-full max-w-[460px] flex-col items-center gap-4 px-2 py-2">
++      {/* Router silhouette */}
++      <div className="relative flex w-full flex-col gap-3 rounded-2xl border border-[var(--u5-border)] bg-[var(--u5-surface)] p-4 shadow-[0_8px_28px_rgba(15,23,42,0.06)]">
++        {/* Top bar: status LED & model */}
++        <div className="flex items-center justify-between border-b border-[var(--u5-hairline)] pb-2.5">
++          <div className="flex items-center gap-2">
++            <span
++              className={`h-2.5 w-2.5 rounded-full ${
++                online ? "bg-[var(--u5-ok)] shadow-[0_0_8px_var(--u5-ok)]" : "bg-[var(--u5-ink-3)]"
++              }`}
++            />
++            <span className="u5-mono text-[length:var(--u5-fs-sm)] font-semibold tracking-tight text-[var(--u5-ink)]">
++              {model}
++            </span>
++          </div>
++          <span className="u5-mono rounded-full bg-[var(--u5-subtle)] px-2 py-0.5 text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-2)]">
++            {upCount}/{ordered.length} 在线
++          </span>
++        </div>
++
++        {/* Rear RJ45 ports */}
++        <div
++          className="grid gap-2"
++          style={{ gridTemplateColumns: `repeat(${Math.max(1, ordered.length)}, minmax(0, 1fr))` }}
++          role="group"
++          aria-label="路由器物理网口"
++        >
++          {ordered.map((p) => {
++            const up = p.status !== "down";
++            const isSelected = activePortId?.toLowerCase() === p.id.toLowerCase();
++            const isWan = p.role === "WAN1" || p.id.toLowerCase() === "wan";
++            const speedLabel =
++              p.status === "up-2.5g"
++                ? "2.5G"
++                : p.status === "up-1g"
++                  ? p.speedMbps
++                    ? p.speedMbps >= 1000
++                      ? `${(p.speedMbps / 1000).toFixed(0)}G`
++                      : `${p.speedMbps}M`
++                    : "1G"
++                  : "未连接";
++
++            return (
++              <button
++                key={p.id}
++                type="button"
++                onClick={() => onSelectPort(p.id)}
++                aria-pressed={isSelected}
++                className={`group flex flex-col items-center gap-1.5 rounded-xl border px-2 py-3 transition ${
++                  isSelected
++                    ? "border-[var(--u5-blue)] bg-[var(--u5-selected)] shadow-sm"
++                    : "border-[var(--u5-hairline)] bg-[var(--u5-subtle)]/50 hover:border-[var(--u5-border)] hover:bg-[var(--u5-hover)]"
++                }`}
++              >
++                <span
++                  className={`u5-mono rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
++                    isWan
++                      ? "bg-[var(--u5-blue)]/15 text-[var(--u5-blue)]"
++                      : "bg-[var(--u5-surface)] text-[var(--u5-ink-2)]"
++                  }`}
++                >
++                  {p.id.toUpperCase()}
++                </span>
++                <div className="my-0.5">
++                  <PortSocketSvg up={up} speedMbps={p.speedMbps} selected={isSelected} />
++                </div>
++                <span
++                  className={`u5-mono text-[length:var(--u5-fs-xs)] font-medium leading-none ${
++                    up ? "text-[var(--u5-ok)]" : "text-[var(--u5-ink-3)]"
++                  }`}
++                >
++                  {speedLabel}
++                </span>
++              </button>
++            );
++          })}
++        </div>
++
++        {/* Bottom ventilation line & subtle label */}
++        <div className="flex items-center justify-between pt-0.5 text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">
++          <span className="u5-mono">DC 12V</span>
++          <span className="u5-mono">qualcommax / ipq60xx</span>
++        </div>
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/UniFiFlowTopology.tsx b/src/components/UniFiFlowTopology.tsx
+index 4657a1e..be61d12 100644
+--- a/src/components/UniFiFlowTopology.tsx
++++ b/src/components/UniFiFlowTopology.tsx
+@@ -74,7 +74,7 @@ export function FlowTree({
+   const anchor = useRef<string | null>(null);
+ 
+   const narrow = useCompactLayout();
+-  const collapseKey = narrow ? "hl-topo-collapsed-m2" : "hl-topo-collapsed-2";
++  const collapseKey = narrow ? "hl-topo-collapsed-m3" : "hl-topo-collapsed-3";
+   const orientKey = narrow ? "hl-topo-orient-m" : "hl-topo-orient";
+   const [orientation, setOrientation] = useState<"horizontal" | "vertical">(() => {
+     const saved = readStored(orientKey);
+diff --git a/src/components/v5/HardwareRadioV5.tsx b/src/components/v5/HardwareRadioV5.tsx
+index e08c3d0..c21b051 100644
+--- a/src/components/v5/HardwareRadioV5.tsx
++++ b/src/components/v5/HardwareRadioV5.tsx
+@@ -60,7 +60,7 @@ export function HardwareRadioV5({
+     [snapProp, storeSlice],
+   );
+   const compact = useCompactLayout();
+-  const [selectedPortId, setSelectedPortId] = useState<string>("eth0");
++  const [selectedPortId, setSelectedPortId] = useState<string>("wan");
+   const [portSeries, setPortSeries] = useState<LivePortHistorySeries[]>([]);
+   const [portStepSec, setPortStepSec] = useState(300);
+ 
+@@ -84,7 +84,7 @@ export function HardwareRadioV5({
+   const activePort = ports.find((p) => p.id.toLowerCase() === selectedPortId.toLowerCase()) || ports[0];
+ 
+   const activePortChart = useMemo(() => {
+-    const s = portSeries.find((item) => item.id.toLowerCase() === (activePort?.id || "eth0").toLowerCase());
++    const s = portSeries.find((item) => item.id.toLowerCase() === (activePort?.id || "wan").toLowerCase());
+     if (!activePort || !s || s.points.length < 2) {
+       return { down: [] as number[], up: [] as number[], labels: [] as string[], hasHistory: false };
+     }
+diff --git a/src/components/v5/PhysicalChainMap.tsx b/src/components/v5/PhysicalChainMap.tsx
+new file mode 100644
+index 0000000..049e36b
+--- /dev/null
++++ b/src/components/v5/PhysicalChainMap.tsx
+@@ -0,0 +1,165 @@
++import type { ApRadioNode, ClientDevice, EthernetPort } from "../../types/network";
++import { fmtCompactRate } from "./UniFiPrimitives";
++
++interface PhysicalChainMapProps {
++  wanOnline: boolean;
++  routerModel: string;
++  gatewayIp: string;
++  apNodes: ApRadioNode[];
++  ports: EthernetPort[];
++  clients: ClientDevice[];
++  onSelectClient: (id: string) => void;
++}
++
++function StatusDot({ online }: { online: boolean }) {
++  return (
++    <span
++      className={`h-2 w-2 shrink-0 rounded-full ${
++        online ? "bg-[var(--u5-ok)] shadow-[0_0_6px_var(--u5-ok)]" : "bg-[var(--u5-ink-3)]"
++      }`}
++    />
++  );
++}
++
++function RateLine({ upMbps, downMbps }: { upMbps?: number; downMbps?: number }) {
++  const hasAny = typeof upMbps === "number" || typeof downMbps === "number";
++  return (
++    <div className="u5-mono mt-0.5 flex items-center gap-2 text-[11px] leading-none">
++      <span className="text-[var(--rate-up)]">↑ {hasAny ? fmtCompactRate(upMbps ?? 0) : "—"}</span>
++      <span className="text-[var(--rate-down)]">↓ {hasAny ? fmtCompactRate(downMbps ?? 0) : "—"}</span>
++    </div>
++  );
++}
++
++export function PhysicalChainMap({
++  wanOnline,
++  routerModel,
++  gatewayIp,
++  apNodes,
++  ports,
++  clients,
++  onSelectClient,
++}: PhysicalChainMapProps) {
++  const findByIp = (ip?: string) => (ip ? clients.find((c) => c.ip === ip) : undefined);
++  const findPort = (id: string) => ports.find((p) => p.id.toLowerCase() === id);
++
++  const wanPort = findPort("wan") ?? findPort("eth0");
++  const lan3Port = findPort("lan3");
++  const lan2Port = findPort("lan2");
++
++  const infraNodes = apNodes.filter((n) => n.id !== "router");
++  if (infraNodes.length === 0) {
++    return null;
++  }
++
++  const nodeBtn = (
++    title: string,
++    sub: string,
++    online: boolean,
++    opts?: {
++      client?: ClientDevice;
++      accent?: boolean;
++      upMbps?: number;
++      downMbps?: number;
++      showRate?: boolean;
++    },
++  ) => {
++    const client = opts?.client;
++    const accent = opts?.accent ?? false;
++    return (
++      <button
++        key={`${title}-${sub}`}
++        type="button"
++        disabled={!client}
++        onClick={() => client && onSelectClient(client.id)}
++        className={`flex min-w-[144px] flex-col gap-0.5 rounded-xl border px-3 py-2 text-left transition ${
++          accent
++            ? "border-[var(--u5-blue)]/50 bg-[var(--u5-selected)]/70"
++            : "border-[var(--u5-border)] bg-[var(--u5-surface)] hover:border-[var(--u5-blue)]/40 hover:bg-[var(--u5-hover)]"
++        } ${client ? "cursor-pointer" : "cursor-default"}`}
++      >
++        <div className="flex items-center gap-1.5">
++          <StatusDot online={online} />
++          <span className="truncate text-[length:var(--u5-fs-sm)] font-semibold text-[var(--u5-ink)]">{title}</span>
++        </div>
++        <span className="u5-mono text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">{sub}</span>
++        {opts?.showRate && <RateLine upMbps={opts.upMbps} downMbps={opts.downMbps} />}
++      </button>
++    );
++  };
++
++  return (
++    <div className="border-b border-[var(--u5-border)] bg-[var(--u5-surface)]/80 px-4 py-3">
++      <div className="mb-2 flex items-center justify-between gap-2">
++        <span className="text-[length:var(--u5-fs-xs)] font-semibold uppercase tracking-wide text-[var(--u5-ink-3)]">
++          物理链路拓扑
++        </span>
++        <span className="u5-mono text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">
++          WAN → {routerModel || "OpenWrt"} → {infraNodes.map((n) => n.name).join(" / ")}
++        </span>
++      </div>
++
++      <div className="flex flex-wrap items-center gap-2 overflow-x-auto pb-1">
++        {nodeBtn("Internet (WAN)", wanOnline ? "已拨号在线" : "未连接", wanOnline, {
++          showRate: true,
++          upMbps: wanPort?.ratesValid !== false ? wanPort?.txMbps : undefined,
++          downMbps: wanPort?.ratesValid !== false ? wanPort?.rxMbps : undefined,
++        })}
++        <span className="text-[var(--u5-ink-3)]">→</span>
++        {nodeBtn(routerModel || "OpenWrt", gatewayIp || "Gateway", true, {
++          accent: true,
++          showRate: true,
++          upMbps: wanPort?.ratesValid !== false ? wanPort?.txMbps : undefined,
++          downMbps: wanPort?.ratesValid !== false ? wanPort?.rxMbps : undefined,
++        })}
++        <span className="text-[var(--u5-ink-3)]">→</span>
++
++        <div className="flex flex-col gap-2">
++          {infraNodes.map((ap) => {
++            const client = findByIp(ap.ip);
++            const children = clients.filter((c) => c.uplinkNodeId === ap.id);
++            const cnt5g = children.filter((c) => c.online && c.band === "5g").length;
++            const cnt24g = children.filter((c) => c.online && c.band === "2.4g").length;
++            const wiredChildren = children.filter((c) => c.band === "wired" && c.ip !== ap.ip);
++            const isWirelessAP = cnt5g + cnt24g > 0 || ap.id === "ap-zte";
++            const port = ap.id === "ap-zte" ? lan3Port : ap.id === "pve-host" ? lan2Port : undefined;
++            const sub = isWirelessAP
++              ? `${ap.ip || ap.model} · 5G:${cnt5g} / 2.4G:${cnt24g}`
++              : ap.ip || ap.model;
++
++            return (
++              <div key={ap.id} className="flex flex-wrap items-center gap-2">
++                {nodeBtn(ap.name, sub, client?.online ?? ap.online, {
++                  client,
++                  showRate: true,
++                  // LAN port perspective: gateway RX = upstream from node, gateway TX = downstream to node
++                  upMbps: port && port.ratesValid !== false ? port.rxMbps : client?.txMbps,
++                  downMbps: port && port.ratesValid !== false ? port.txMbps : client?.rxMbps,
++                })}
++                {isWirelessAP ? (
++                  <span className="u5-mono text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">
++                    → {cnt5g + cnt24g} 台无线终端
++                  </span>
++                ) : wiredChildren.length > 0 ? (
++                  <>
++                    <span className="text-[var(--u5-ink-3)]">→</span>
++                    <div className="flex flex-wrap items-center gap-2">
++                      {wiredChildren.map((child) =>
++                        nodeBtn(child.alias || child.name, child.ip, child.online, {
++                          client: child,
++                          showRate: true,
++                          upMbps: child.txMbps,
++                          downMbps: child.rxMbps,
++                        }),
++                      )}
++                    </div>
++                  </>
++                ) : null}
++              </div>
++            );
++          })}
++        </div>
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/v5/TopologyV5.tsx b/src/components/v5/TopologyV5.tsx
+index 50fadf5..caab29d 100644
+--- a/src/components/v5/TopologyV5.tsx
++++ b/src/components/v5/TopologyV5.tsx
+@@ -6,7 +6,8 @@ import { createLiveBaseSnapshot } from "../../engine/liveAdapter";
+ import { useCompactLayout } from "../../hooks/useCompactLayout";
+ import { shallowEqual, useTelemetrySlice, type TelemetryState } from "../../store/telemetryStore";
+ import { HomeFloorplan } from "../HomeFloorplan";
+-import { UniFiFlowTopology, type TopologyGroupBy } from "../UniFiFlowTopology";
++import { PhysicalChainMap } from "./PhysicalChainMap";
++import { UniFiFlowTopology, classifyDeviceCategory, type TopologyGroupBy } from "../UniFiFlowTopology";
+ import { CapsuleSeg, UniFiCheckbox } from "./UniFiPrimitives";
+ 
+ export type TopologySubTab = "flow" | "floorplan";
+@@ -30,7 +31,7 @@ interface TopologyV5Props {
+   onSelectClient: (id: string) => void;
+ }
+ 
+-type ScopeFilter = "all" | "wired" | "5g" | "2.4g" | "iot" | `ap:${string}`;
++type ScopeFilter = "all" | "wired" | "5g" | "2.4g" | "iot" | "cat:iot" | `ap:${string}`;
+ 
+ function isApInfra(c: ClientDevice): boolean {
+   return c.kind === "router-ap" || c.kind === "mesh-ap";
+@@ -51,13 +52,28 @@ export function TopologyV5({ snap: snapProp, subTab, onSubTabChange, onSelectCli
+   );
+   const compact = useCompactLayout();
+   const [query, setQuery] = useState("");
+-  const [groupBy, setGroupBy] = useState<TopologyGroupBy>("type");
++  const [groupBy, setGroupBy] = useState<TopologyGroupBy>("link");
+   const [scope, setScope] = useState<ScopeFilter>("all");
+   const [showOnline, setShowOnline] = useState(true);
+   const [showOffline, setShowOffline] = useState(false);
+   const [onlyActiveRate, setOnlyActiveRate] = useState(false);
+ 
+-  const nonInfraClients = useMemo(() => snap.clients.filter((c) => !isApInfra(c)), [snap.clients]);
++  const apInfraSet = useMemo(() => {
++    const macs = new Set((snap.apNodes ?? []).map((a) => (a.mac || "").toUpperCase()).filter(Boolean));
++    const ips = new Set((snap.apNodes ?? []).map((a) => (a.ip || "").trim()).filter(Boolean));
++    return { macs, ips };
++  }, [snap.apNodes]);
++
++  const nonInfraClients = useMemo(
++    () =>
++      snap.clients.filter(
++        (c) =>
++          !isApInfra(c) &&
++          !apInfraSet.macs.has((c.mac || "").toUpperCase()) &&
++          !apInfraSet.ips.has((c.ip || "").trim()),
++      ),
++    [snap.clients, apInfraSet],
++  );
+ 
+   const counts = useMemo(() => {
+     const visible = nonInfraClients.filter((c) => (c.online ? showOnline : showOffline));
+@@ -72,6 +88,7 @@ export function TopologyV5({ snap: snapProp, subTab, onSubTabChange, onSelectCli
+       g5: visible.filter((c) => c.band === "5g").length,
+       g24: visible.filter((c) => c.band === "2.4g").length,
+       iot: visible.filter((c) => c.band === "iot").length,
++      catIot: visible.filter((c) => classifyDeviceCategory(c).key === "cat-iot").length,
+       wired: visible.filter((c) => c.band === "wired").length,
+       apCounts,
+     };
+@@ -82,7 +99,7 @@ export function TopologyV5({ snap: snapProp, subTab, onSubTabChange, onSelectCli
+       { id: "all" as ScopeFilter, label: tr("全部终端"), count: counts.all },
+       { id: "5g" as ScopeFilter, label: "5 GHz", count: counts.g5 },
+       { id: "2.4g" as ScopeFilter, label: "2.4 GHz", count: counts.g24 },
+-      { id: "iot" as ScopeFilter, label: tr("IoT 专网"), count: counts.iot },
++      { id: "cat:iot" as ScopeFilter, label: tr("智能家居 IoT"), count: counts.catIot },
+       { id: "wired" as ScopeFilter, label: tr("有线直连"), count: counts.wired },
+       ...snap.apNodes.map((ap) => ({
+         id: `ap:${ap.id}` as ScopeFilter,
+@@ -94,14 +111,24 @@ export function TopologyV5({ snap: snapProp, subTab, onSubTabChange, onSelectCli
+   );
+ 
+   const selectedApId = scope.startsWith("ap:") ? scope.slice(3) : null;
+-  const bandFilter: "all" | "wired" | "5g" | "2.4g" | "iot" = selectedApId ? "all" : (scope as "all" | "wired" | "5g" | "2.4g" | "iot");
++  const isCatIot = scope === "cat:iot";
++  const bandFilter: "all" | "wired" | "5g" | "2.4g" | "iot" =
++    selectedApId || isCatIot ? "all" : (scope as "all" | "wired" | "5g" | "2.4g" | "iot");
+   const scopedSnap = useMemo(() => {
+-    if (!selectedApId) return snap;
+-    return {
+-      ...snap,
+-      clients: snap.clients.filter((c) => isApInfra(c) || c.uplinkNodeId === selectedApId),
+-    };
+-  }, [snap, selectedApId]);
++    if (selectedApId) {
++      return {
++        ...snap,
++        clients: snap.clients.filter((c) => isApInfra(c) || c.uplinkNodeId === selectedApId),
++      };
++    }
++    if (isCatIot) {
++      return {
++        ...snap,
++        clients: snap.clients.filter((c) => isApInfra(c) || classifyDeviceCategory(c).key === "cat-iot"),
++      };
++    }
++    return snap;
++  }, [snap, selectedApId, isCatIot]);
+ 
+   return (
+     <div className={`flex flex-col ${subTab === "flow" && !compact ? "min-h-0 flex-1 overflow-hidden" : ""}`}>
+@@ -131,7 +158,18 @@ export function TopologyV5({ snap: snapProp, subTab, onSubTabChange, onSelectCli
+         <div className="mx-auto w-full max-w-[1440px]">
+           <HomeFloorplan snap={snap} onSelectClient={onSelectClient} />
+         </div>
+-      ) : !compact ? (
++      ) : (
++        <>
++          <PhysicalChainMap
++            wanOnline={snap.wanOnline}
++            routerModel={snap.router.model || "OpenWrt"}
++            gatewayIp={snap.router.gatewayIp || ""}
++            apNodes={snap.apNodes}
++            ports={snap.ports}
++            clients={snap.clients}
++            onSelectClient={onSelectClient}
++          />
++          {!compact ? (
+         /* ===================== DESKTOP: 6.0 LEFT SIDEBAR + REAL 3.0/4.0 UNIFI FLOW TOPOLOGY ===================== */
+         <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--u5-canvas)]">
+           {/* Left Pure-White Filter Sidebar */}
+@@ -247,6 +285,8 @@ export function TopologyV5({ snap: snapProp, subTab, onSubTabChange, onSelectCli
+             onSelectClient={onSelectClient}
+           />
+         </div>
++          )}
++        </>
+       )}
+     </div>
+   );
+diff --git a/src/engine/normalize/baseSnapshot.ts b/src/engine/normalize/baseSnapshot.ts
+index 9231a7a..c3fdc17 100644
+--- a/src/engine/normalize/baseSnapshot.ts
++++ b/src/engine/normalize/baseSnapshot.ts
+@@ -379,10 +379,10 @@ export function defaultPortMeta(
+   peerName?: string,
+   wanOnline?: boolean
+ ): Pick<EthernetPort, "role" | "label" | "connectedTo" | "zone" | "vlanLabel" | "cableNote"> {
+-  if (id.toLowerCase() === "eth0") {
++  if (id.toLowerCase() === "eth0" || id.toLowerCase() === "wan") {
+     return {
+       role: "WAN1",
+-      label: "ETH0 / WAN",
++      label: `${id.toUpperCase()} / WAN`,
+       connectedTo: wanOnline ? tr("上联 WAN (PPPoE)") : undefined,
+       zone: "external",
+       vlanLabel: "WAN",
+@@ -448,8 +448,8 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
+     wanOnline: false,
+     scenario: "normal",
+     router: {
+-      model: "BKHD H31XF-N150",
+-      cpuModel: "Intel N150 (4C / 4T)",
++      model: "JDCloud RE-SS-01",
++      cpuModel: "Qualcomm IPQ60xx (4C / A53)",
+       osVersion: "OpenWrt",
+       kernelVersion: "",
+       gatewayIp: inferGatewayIp(),
+@@ -475,7 +475,7 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
+       proxyRates: [],
+       path: [],
+       online: false,
+-      version: tr("未启动 (Nikki 已停止)"),
++      version: tr("未启动 (OpenClash 已停止)"),
+       mode: "direct",
+       tunStack: "tproxy / fw4",
+       memoryMb: undefined,
+diff --git a/src/engine/normalize/mergeTelemetry.ts b/src/engine/normalize/mergeTelemetry.ts
+index 8e87f4c..a38afaa 100644
+--- a/src/engine/normalize/mergeTelemetry.ts
++++ b/src/engine/normalize/mergeTelemetry.ts
+@@ -48,7 +48,7 @@ export function mergeLiveTelemetry(
+   const sampledAt = finiteNum(live?.timestamp) ?? Date.now();
+   const rawPorts = Array.isArray(live?.ports) ? live.ports : [];
+   const wanPort = rawPorts.find(
+-    (p) => p && typeof p === "object" && typeof p.id === "string" && p.id.toLowerCase() === "eth0"
++    (p) => p && typeof p === "object" && typeof p.id === "string" && (p.id.toLowerCase() === "eth0" || p.id.toLowerCase() === "wan")
+   );
+   const downMbps = wanPort && wanPort.ratesValid !== false ? finiteNum(wanPort.rxMbps) : undefined;
+   const upMbps = wanPort && wanPort.ratesValid !== false ? finiteNum(wanPort.txMbps) : undefined;
+@@ -133,6 +133,7 @@ export function mergeLiveTelemetry(
+     const idStr = cleanStr(d.id);
+     if (!mount && !device && !idStr) continue;
+     const isSata = mount.includes("sata") || device.includes("sda");
++    const isEmmc = mount.includes("mmcblk") || device.includes("mmcblk");
+     const healthPct = finiteNum(d.healthPct);
+     const powerOnHours = finiteNum(d.powerOnHours);
+     const tbwTb = finiteNum(d.tbwTb);
+@@ -144,7 +145,7 @@ export function mergeLiveTelemetry(
+       name: (typeof d.name === "string" && d.name) || mount || device || idStr,
+       model: (typeof d.model === "string" && d.model) || device,
+       busType: "Built-in",
+-      interface: isSata ? "Internal SATA 3.0" : "M.2 NVMe",
++      interface: isEmmc ? "eMMC" : isSata ? "Internal SATA 3.0" : "M.2 NVMe",
+       mountPoint: mount,
+       filesystem: (typeof d.filesystem === "string" && d.filesystem) || "ext4",
+       role: (typeof d.role === "string" && d.role) || device,
+diff --git a/src/features/hardware/HardwarePortsSection.tsx b/src/features/hardware/HardwarePortsSection.tsx
+index d6fcef7..dfefe5d 100644
+--- a/src/features/hardware/HardwarePortsSection.tsx
++++ b/src/features/hardware/HardwarePortsSection.tsx
+@@ -1,9 +1,7 @@
+ import { tr } from "../../i18n/index.ts";
+-import { useState } from "react";
+ import type { EthernetPort, FanTelemetry, NetworkSnapshot } from "../../types/network";
+ import { DeviceIcon } from "../../components/DeviceIcon";
+-import { N150Chassis, type Perspective } from "../../components/N150Chassis";
+-import { FrontInspector, FrontPorts } from "../../components/N150ChassisTwin";
++import { GenericRouterChassis } from "../../components/GenericRouterChassis";
+ import {
+   DualAreaChart,
+   InsetKeyValueRow,
+@@ -45,7 +43,7 @@ export function HardwarePortsSection({
+   ports,
+   activePort,
+   activePortChart,
+-  fan,
++  fan: _fan,
+   compact,
+   onSelectPort,
+ }: {
+@@ -57,10 +55,6 @@ export function HardwarePortsSection({
+   compact: boolean;
+   onSelectPort: (id: string) => void;
+ }) {
+-  const [chassisView, setChassisView] = useState<Perspective>("rear");
+-  const [chassisManual, setChassisManual] = useState(false);
+-  const [selectedFrontPort, setSelectedFrontPort] = useState<string>("HDMI");
+-
+   const peakUp = activePortChart.up.length > 0 ? Math.max(...activePortChart.up) : 0;
+   const peakDown = activePortChart.down.length > 0 ? Math.max(...activePortChart.down) : 0;
+   const chartLabels =
+@@ -73,7 +67,7 @@ export function HardwarePortsSection({
+       {!compact && (
+         <div className="flex flex-col gap-0.5">
+           <span className="whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold text-[var(--u5-ink)]">
+-            BKHD H31XF-N150
++            {snap.router.model || "JDCloud RE-SS-01"}
+           </span>
+           <div className="u5-mono truncate text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">
+             {snap.router.cpuModel} / {snap.router.osVersion}
+@@ -81,79 +75,19 @@ export function HardwarePortsSection({
+         </div>
+       )}
+ 
+-      <div className="u5-n150-stage relative flex h-[210px] w-full items-center justify-center overflow-hidden sm:h-[250px] lg:h-[260px] [&_.bk-drawing]:!my-0 [&_.bk-drawing]:shrink-0">
+-        <N150Chassis
+-          view={chassisView}
+-          manual={chassisManual}
+-          artPrefix="hw-front"
+-          onCamera={(v, m) => {
+-            setChassisView(v);
+-            setChassisManual(m);
+-          }}
+-          select={(id) => {
+-            const hit = ports.find((p) => p.id.toLowerCase() === id.toLowerCase());
+-            if (hit) onSelectPort(hit.id);
+-            else setSelectedFrontPort(id);
+-          }}
++      <div className="relative flex min-h-[210px] w-full items-center justify-center overflow-hidden sm:min-h-[240px]">
++        <GenericRouterChassis
++          model={snap.router.model || "JDCloud RE-SS-01"}
+           ports={ports}
+-          io={snap.router.hardwareIo}
++          activePortId={activePort?.id}
++          onSelectPort={onSelectPort}
+           online={true}
+-          rpm={fan?.rpm ?? snap.router.fanRpm}
+         />
+       </div>
+ 
+       <div className="flex flex-col gap-2">
+-        {chassisView === "front" ? (
+-          <div className="bk-twin !flex min-h-[84px] w-full items-center [container-type:inline-size] [&_.bk-front]:!min-h-[84px] [&_.bk-front]:w-full [&_.bk-front]:!pb-0 [&_.bk-front_button]:rounded-[var(--u5-r-ctrl)] [&_.bk-front_button]:px-1 [&_.bk-front_button]:py-1.5 [&_.bk-front_button]:transition [&_.bk-front_button:hover]:bg-[var(--u5-hover)]">
+-            <FrontPorts
+-              active={selectedFrontPort}
+-              select={setSelectedFrontPort}
+-              io={snap.router.hardwareIo}
+-              artPrefix="hw-front"
+-            />
+-          </div>
+-        ) : (
+-          <div className="grid min-h-[84px] w-full grid-cols-6 items-center gap-1.5 lg:hidden" role="group" aria-label={tr("背面 6 口 2.5G 物理网口")}>
+-            {ports.map((p) => {
+-              const isSelected = activePort?.id === p.id;
+-              const up = p.status !== "down";
+-              return (
+-                <button
+-                  key={p.id}
+-                  type="button"
+-                  onClick={() => onSelectPort(p.id)}
+-                  aria-pressed={isSelected}
+-                  className={`flex h-[74px] flex-col items-center justify-center gap-1 rounded-[var(--u5-r-ctrl)] px-1 py-1.5 text-center transition ${
+-                    isSelected ? "bg-[var(--u5-selected)]" : "bg-transparent hover:bg-[var(--u5-hover)]"
+-                  }`}
+-                >
+-                  <span
+-                    className={`u5-mono text-[length:var(--u5-fs-xs)] font-semibold uppercase leading-none ${
+-                      isSelected ? "text-[var(--u5-blue)]" : up ? "text-[var(--u5-ink)]" : "text-[var(--u5-ink-3)]"
+-                    }`}
+-                  >
+-                    {p.id}
+-                  </span>
+-                  <PortSocketSvg up={up} speedMbps={p.speedMbps} selected={isSelected} />
+-                  <span
+-                    className={`u5-mono text-[length:var(--u5-fs-xs)] font-medium leading-none ${
+-                      up ? "text-[var(--u5-ink)]" : "text-[var(--u5-ink-3)]"
+-                    }`}
+-                  >
+-                    {p.status === "up-2.5g" ? "2.5G" : p.status === "up-1g" ? "1G" : tr("未连接##网口")}
+-                  </span>
+-                </button>
+-              );
+-            })}
+-          </div>
+-        )}
+-
+         <div className="flex min-h-[42px] items-center border-t border-[var(--u5-hairline)] pt-2.5">
+-          {chassisView === "front" ? (
+-            <div className="bk-twin !block w-full [&_.bk-inspector]:!border-t-0 [&_.bk-inspector]:!pt-0">
+-              <FrontInspector id={selectedFrontPort} io={snap.router.hardwareIo} />
+-            </div>
+-          ) : activePort ? (
++          {activePort ? (
+             compact ? (
+               <div className="flex w-full items-center justify-between gap-3">
+                 <div className="flex min-w-0 items-center gap-2.5">
+diff --git a/src/features/hardware/HardwareSpecsCard.tsx b/src/features/hardware/HardwareSpecsCard.tsx
+index 03ee5c7..4117296 100644
+--- a/src/features/hardware/HardwareSpecsCard.tsx
++++ b/src/features/hardware/HardwareSpecsCard.tsx
+@@ -49,24 +49,24 @@ export function HardwareSpecsCard({
+             ? "text-[var(--u5-warn)]"
+             : "text-[var(--u5-ok)]",
+     },
+-    { label: "CPU PECI", value: fan?.cpuPeciC ? `${fan.cpuPeciC}°C` : "—", tone: "text-[var(--u5-ink)]" },
+-    { label: tr("主板温度"), value: fan?.boardTempC ? `${fan.boardTempC}°C` : "—", tone: "text-[var(--u5-ink)]" },
+-    {
+-      label: tr("VRM 供电"),
+-      value: fan?.vrmTempC ? `${fan.vrmTempC}°C` : "—",
+-      tone: (fan?.vrmTempC ?? 0) >= 65 ? "text-[var(--u5-warn)]" : "text-[var(--u5-ink)]",
+-    },
+-    { label: tr("NVMe 固态"), value: nvmeDrive?.tempC ? `${nvmeDrive.tempC}°C` : "—", tone: "text-[var(--u5-ok)]" },
+-    {
+-      label: tr("PWM 占空比"),
+-      value:
+-        fan?.available && fan.mode === "auto" && fan.rpm === 0 && fan.dutyPct === 0
+-          ? tr("自动停转")
+-          : fan?.available && Number.isFinite(fan.dutyPct)
+-            ? `${fan.dutyPct}%`
+-            : "—",
+-      tone: "text-[var(--u5-blue)]",
+-    },
++    ...(fan?.cpuPeciC ? [{ label: "CPU PECI", value: `${fan.cpuPeciC}°C`, tone: "text-[var(--u5-ink)]" }] : []),
++    ...(fan?.boardTempC ? [{ label: tr("主板温度"), value: `${fan.boardTempC}°C`, tone: "text-[var(--u5-ink)]" }] : []),
++    ...(fan?.vrmTempC
++      ? [{ label: tr("VRM 供电"), value: `${fan.vrmTempC}°C`, tone: fan.vrmTempC >= 65 ? "text-[var(--u5-warn)]" : "text-[var(--u5-ink)]" }]
++      : []),
++    ...(nvmeDrive?.tempC ? [{ label: tr("NVMe 固态"), value: `${nvmeDrive.tempC}°C`, tone: "text-[var(--u5-ok)]" }] : []),
++    ...(fan?.available
++      ? [{
++          label: tr("PWM 占空比"),
++          value:
++            fan.mode === "auto" && fan.rpm === 0 && fan.dutyPct === 0
++              ? tr("自动停转")
++              : Number.isFinite(fan.dutyPct)
++                ? `${fan.dutyPct}%`
++                : "—",
++          tone: "text-[var(--u5-blue)]",
++        }]
++      : []),
+   ];
+ 
+   const usbDevByPort = new Map((io?.usbDevices ?? []).map((u) => [u.portLabel ?? "", u.name]));
+@@ -179,9 +179,9 @@ export function HardwareSpecsCard({
+         <dl className="grid grid-cols-1 gap-x-3 gap-y-2 text-[length:var(--u5-fs-sm)] min-[380px]:grid-cols-2 md:gap-x-6">
+           {[
+             [tr("处理器"), snap.router.cpuModel],
+-            [tr("温控芯片"), fan?.chip || "ITE IT8784E"],
+-            [tr("网卡阵列"), "Intel I226-V × 6"],
+-            [tr("温控阈值"), fan ? tr("{0}°C 起转 / {1}°C 满速", fan.autoStartC, fan.autoFullC) : "40°C / 75°C"],
++            [tr("温控芯片"), fan?.chip || "被动散热 (cpu-thermal)"],
++            [tr("网卡阵列"), "Qualcomm 1GbE × 4"],
++            [tr("温控阈值"), fan && fan.available ? tr("{0}°C 起转 / {1}°C 满速", fan.autoStartC, fan.autoFullC) : "无风扇（被动散热）"],
+           ].map(([label, value]) => (
+             <div key={label} className="flex min-w-0 flex-col gap-1 border-b border-[var(--u5-hairline)] py-1.5 md:flex-row md:items-center md:justify-between md:gap-2">
+               <dt className="shrink-0 text-[var(--u5-ink-3)]">{label}</dt>
+@@ -219,35 +219,41 @@ export function HardwareSpecsCard({
+           </div>
+         )}
+ 
+-        <div className="flex flex-col gap-2 border-t border-[var(--u5-hairline)] pt-3">
+-          <div className="flex flex-col gap-1 text-[length:var(--u5-fs-sm)] md:flex-row md:items-center md:justify-between md:gap-0">
+-            <span className="font-medium text-[var(--u5-ink-3)]">{tr("前面板 I/O 与网桥 MAC 分布")}</span>
+-            {Object.keys(portMacCounts).length > 0 && (
+-              <span className="u5-mono text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-2)]">
+-                {Object.entries(portMacCounts)
+-                  .sort(([a], [b]) => a.localeCompare(b))
+-                  .map(([p, cnt]) => tr("{0}: {1} 台", p, cnt))
+-                  .join(" / ")}
++        {(Object.keys(portMacCounts).length > 0 || Boolean(fan?.available)) && (
++          <div className="flex flex-col gap-2 border-t border-[var(--u5-hairline)] pt-3">
++            <div className="flex flex-col gap-1 text-[length:var(--u5-fs-sm)] md:flex-row md:items-center md:justify-between md:gap-0">
++              <span className="font-medium text-[var(--u5-ink-3)]">
++                {fan?.available ? tr("前面板 I/O 与网桥 MAC 分布") : tr("网桥 MAC 分布")}
+               </span>
++              {Object.keys(portMacCounts).length > 0 && (
++                <span className="u5-mono text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-2)]">
++                  {Object.entries(portMacCounts)
++                    .sort(([a], [b]) => a.localeCompare(b))
++                    .map(([p, cnt]) => tr("{0}: {1} 台", p, cnt))
++                    .join(" / ")}
++                </span>
++              )}
++            </div>
++            {fan?.available && (
++              <div className="flex flex-wrap gap-1.5">
++                {frontIoItems.map((item) => (
++                  <span
++                    key={item.label}
++                    className={`u5-mono inline-flex items-center gap-1.5 rounded-[var(--u5-r-xs)] border px-2 py-1 text-[length:var(--u5-fs-xs)] ${
++                      item.active
++                        ? "border-[var(--u5-blue)]/40 bg-[var(--u5-selected)] text-[var(--u5-blue)]"
++                        : "border-[var(--u5-hairline)] bg-[var(--u5-subtle)]/55 text-[var(--u5-ink-3)]"
++                    }`}
++                  >
++                    <span className={`h-1.5 w-1.5 rounded-full ${item.active ? "bg-[var(--u5-ok)]" : "bg-[var(--u5-border)]"}`} />
++                    <span>{item.label}</span>
++                    <span className="opacity-75">{item.detail}</span>
++                  </span>
++                ))}
++              </div>
+             )}
+           </div>
+-          <div className="flex flex-wrap gap-1.5">
+-            {frontIoItems.map((item) => (
+-              <span
+-                key={item.label}
+-                className={`u5-mono inline-flex items-center gap-1.5 rounded-[var(--u5-r-xs)] border px-2 py-1 text-[length:var(--u5-fs-xs)] ${
+-                  item.active
+-                    ? "border-[var(--u5-blue)]/40 bg-[var(--u5-selected)] text-[var(--u5-blue)]"
+-                    : "border-[var(--u5-hairline)] bg-[var(--u5-subtle)]/55 text-[var(--u5-ink-3)]"
+-                }`}
+-              >
+-                <span className={`h-1.5 w-1.5 rounded-full ${item.active ? "bg-[var(--u5-ok)]" : "bg-[var(--u5-border)]"}`} />
+-                <span>{item.label}</span>
+-                <span className="opacity-75">{item.detail}</span>
+-              </span>
+-            ))}
+-          </div>
+-        </div>
++        )}
+       </section>
+     </div>
+   );
+diff --git a/src/features/hardware/HardwareThermalSection.tsx b/src/features/hardware/HardwareThermalSection.tsx
+index 4f3f4ef..f1479bb 100644
+--- a/src/features/hardware/HardwareThermalSection.tsx
++++ b/src/features/hardware/HardwareThermalSection.tsx
+@@ -235,17 +235,19 @@ export function HardwareThermalSection({
+     }
+   };
+ 
++  const hasFan = Boolean(fan?.available);
++
+   return (
+     <section className="u5-m-card flex flex-col gap-3 p-4 lg:!rounded-none lg:!border-0 lg:!bg-transparent lg:p-0 lg:!shadow-none">
+       <div className="flex flex-wrap items-center justify-between gap-2">
+-        <span className="u5-sec-title">{tr("散热与风扇")}</span>
++        <span className="u5-sec-title">{hasFan ? tr("散热与风扇") : tr("散热与温度")}</span>
+         <div className="flex flex-wrap items-center gap-2.5">
+           {!compact && (
+-            <div className="[&>div]:!space-y-0 [&>div]:!border-t-0 [&>div]:!pt-0 [&>div]:border-r [&>div]:border-[var(--u5-hairline)] [&>div]:pr-2.5 [&_.u5-capsule-seg>button]:!px-2.5">
++            <div className={`[&>div]:!space-y-0 [&>div]:!border-t-0 [&>div]:!pt-0 ${hasFan ? "[&>div]:border-r [&>div]:border-[var(--u5-hairline)] [&>div]:pr-2.5" : ""} [&_.u5-capsule-seg>button]:!px-2.5`}>
+               <CpuFreqRow />
+             </div>
+           )}
+-          {compact ? (
++          {hasFan && (compact ? (
+             <div className="w-[186px]">
+               <OutlineSeg
+                 ariaLabel={tr("风扇模式")}
+@@ -268,13 +270,13 @@ export function HardwareThermalSection({
+                 { id: "full", label: tr("满速") },
+               ]}
+             />
+-          )}
++          ))}
+         </div>
+       </div>
+ 
+-      <div className="grid grid-cols-4 divide-x divide-[var(--u5-border)] py-1 text-center">
++      <div className={`grid ${hasFan ? "grid-cols-4" : "grid-cols-2"} divide-x divide-[var(--u5-border)] py-1 text-center`}>
+         <div className="px-1">
+-          <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">CPU</div>
++          <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">CPU 温度</div>
+           <div
+             className={`u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold sm:text-[length:var(--u5-fs-lg)] ${
+               typeof snap.router.tempC !== "number"
+@@ -289,46 +291,64 @@ export function HardwareThermalSection({
+             {typeof snap.router.tempC === "number" ? `${snap.router.tempC}°C` : "—"}
+           </div>
+         </div>
+-        <div className="px-1">
+-          <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">NVMe</div>
+-          <div
+-            className={`u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold sm:text-[length:var(--u5-fs-lg)] ${
+-              !nvmeDrive?.tempC
+-                ? "text-[var(--u5-ink-3)]"
+-                : nvmeDrive.tempC >= 68
+-                  ? "text-[var(--u5-bad)]"
+-                  : nvmeDrive.tempC >= 55
+-                    ? "text-[var(--u5-warn)]"
+-                    : "text-[var(--u5-ok)]"
+-            }`}
+-          >
+-            {nvmeDrive?.tempC ? `${nvmeDrive.tempC}°C` : "—"}
+-          </div>
+-        </div>
+-        <div className="px-1">
+-          <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">{tr("功耗")}</div>
+-          <div className="u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold text-[var(--u5-ink)] sm:text-[length:var(--u5-fs-lg)]">
+-            {typeof (snap.router.cpuPowerW ?? snap.router.powerWatts) === "number"
+-              ? `${(snap.router.cpuPowerW ?? snap.router.powerWatts)!.toFixed(1)}W`
+-              : "—"}
+-          </div>
+-        </div>
+-        <div className="px-1">
+-          <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">{tr("风扇")}</div>
+-          <div className="u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold text-[var(--u5-blue)] sm:text-[length:var(--u5-fs-lg)]">
+-            {typeof (fan?.rpm ?? snap.router.fanRpm) === "number" ? (
+-              <>
+-                {fan?.rpm ?? snap.router.fanRpm}
+-                <span className="ml-0.5 text-[length:var(--u5-fs-xs)] font-medium opacity-80 sm:text-[length:var(--u5-fs-sm)]">RPM</span>
+-              </>
+-            ) : (
+-              "—"
+-            )}
++        {!hasFan && (
++          <div className="px-1">
++            <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">散热方式</div>
++            <div className="u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold text-[var(--u5-ink)] sm:text-[length:var(--u5-fs-lg)]">
++              被动散热
++            </div>
+           </div>
+-        </div>
++        )}
++        {hasFan && (
++          <>
++            <div className="px-1">
++              <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">NVMe</div>
++              <div
++                className={`u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold sm:text-[length:var(--u5-fs-lg)] ${
++                  !nvmeDrive?.tempC
++                    ? "text-[var(--u5-ink-3)]"
++                    : nvmeDrive.tempC >= 68
++                      ? "text-[var(--u5-bad)]"
++                      : nvmeDrive.tempC >= 55
++                        ? "text-[var(--u5-warn)]"
++                        : "text-[var(--u5-ok)]"
++                }`}
++              >
++                {nvmeDrive?.tempC ? `${nvmeDrive.tempC}°C` : "—"}
++              </div>
++            </div>
++            <div className="px-1">
++              <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">{tr("功耗")}</div>
++              <div className="u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold text-[var(--u5-ink)] sm:text-[length:var(--u5-fs-lg)]">
++                {typeof (snap.router.cpuPowerW ?? snap.router.powerWatts) === "number"
++                  ? `${(snap.router.cpuPowerW ?? snap.router.powerWatts)!.toFixed(1)}W`
++                  : "—"}
++              </div>
++            </div>
++            <div className="px-1">
++              <div className="text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">{tr("风扇")}</div>
++              <div className="u5-mono mt-0.5 whitespace-nowrap text-[length:var(--u5-fs-md)] font-semibold text-[var(--u5-blue)] sm:text-[length:var(--u5-fs-lg)]">
++                {typeof (fan?.rpm ?? snap.router.fanRpm) === "number" ? (
++                  <>
++                    {fan?.rpm ?? snap.router.fanRpm}
++                    <span className="ml-0.5 text-[length:var(--u5-fs-xs)] font-medium opacity-80 sm:text-[length:var(--u5-fs-sm)]">RPM</span>
++                  </>
++                ) : (
++                  "—"
++                )}
++              </div>
++            </div>
++          </>
++        )}
+       </div>
+ 
+-      <PwmFanCurveSvg fan={fan} cpuTemp={snap.router.tempC} compact={compact} />
++      {hasFan ? (
++        <PwmFanCurveSvg fan={fan} cpuTemp={snap.router.tempC} compact={compact} />
++      ) : (
++        <div className="rounded-[var(--u5-r-ctrl)] border border-[var(--u5-hairline)] bg-[var(--u5-subtle)]/50 px-3 py-2 text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-2)]">
++          当前设备为无风扇被动散热架构（Qualcomm IPQ60xx `cpu-thermal`），实时温度已在上方显示。
++        </div>
++      )}
+       {fanMsg && <div className="text-[length:var(--u5-fs-sm)] text-[var(--u5-blue)]">{fanMsg}</div>}
+ 
+       {compact && (
+diff --git a/src/features/topology/topologyBuilders.ts b/src/features/topology/topologyBuilders.ts
+index 1d0d914..7baed94 100644
+--- a/src/features/topology/topologyBuilders.ts
++++ b/src/features/topology/topologyBuilders.ts
+@@ -73,7 +73,14 @@ function partitionByApNodes(
+       ...b,
+       key: idx === 0 ? b.key : `${ap.id}:${b.key}`,
+     }));
+-    const rates = measuredRates(clients);
++    const clientRates = measuredRates(clients);
++    const portId = ap.id === "ap-zte" ? "lan3" : ap.id === "pve-host" ? "lan2" : "";
++    const portHit = portId ? (snap.ports ?? []).find((p) => p.id.toLowerCase() === portId) : undefined;
++    // On a LAN port: gateway TX = downstream to the branch, gateway RX = upstream from the branch
++    const rates =
++      portHit && portHit.ratesValid !== false && (portHit.txMbps != null || portHit.rxMbps != null)
++        ? { rxMbps: portHit.txMbps, txMbps: portHit.rxMbps }
++        : clientRates;
+     const matchedClient = snap.clients.find(
+       (c) => (ap.mac && c.mac.toLowerCase() === ap.mac.toLowerCase()) || c.id === ap.id,
+     );
+@@ -158,8 +165,8 @@ function makeWiredNode(x: number, y: number, count: number, rxMbps?: number, txM
+     id: "ssid-router-wired",
+     x,
+     y,
+-    title: tr("有线直连 (ETH)"),
+-    badge: tr("有线直连 (ETH)"),
++    title: tr("局域网终端 (br-lan)"),
++    badge: tr("局域网终端 (br-lan)"),
+     badgeColor: "var(--u5-blue)",
+     badgeIcon: "wired",
+     kind: "ssid",
+@@ -222,7 +229,12 @@ function makeClientNode(c: ClientDevice, x: number, y: number, withLinkSubtitle:
+ }
+ 
+ function buildOrientedGraph(input: BuildGraphInput, isVertical: boolean) {
+-  const { snap, groupBy, livingGroups, wiredDirect, bedroomClients, onlineCount, collapsed, narrow } = input;
++  const { snap, groupBy, livingGroups, bedroomClients, onlineCount, collapsed, narrow } = input;
++  const apMacs = new Set((snap.apNodes ?? []).map((a) => (a.mac || "").toUpperCase()).filter(Boolean));
++  const apIps = new Set((snap.apNodes ?? []).map((a) => (a.ip || "").trim()).filter(Boolean));
++  const wiredDirect = input.wiredDirect.filter(
++    (c) => !apMacs.has((c.mac || "").toUpperCase()) && !apIps.has((c.ip || "").trim()),
++  );
+   const outNodes: TopoNode[] = [];
+   const outEdges: TopoEdge[] = [];
+   const totalDown = snap.router.wan1DownMbps;
+diff --git a/src/features/topology/topologyTypes.ts b/src/features/topology/topologyTypes.ts
+index 2b77234..945c037 100644
+--- a/src/features/topology/topologyTypes.ts
++++ b/src/features/topology/topologyTypes.ts
+@@ -8,17 +8,17 @@ export type SsidBucketKey = "wired" | "band-5g" | "band-24g" | "iot-5g" | "iot-2
+ 
+ export const COLLAPSED_DEFAULT: Record<string, boolean> = {
+   gateway: false,
+-  "router-wired": true,
+-  wired: true,
+-  "band-5g": true,
+-  "band-24g": true,
+-  "iot-5g": true,
+-  "iot-24g": true,
+-  vpn: true,
+-  wireless: true,
+-  "cat-personal": true,
+-  "cat-media": true,
+-  "cat-iot": true,
++  "router-wired": false,
++  wired: false,
++  "band-5g": false,
++  "band-24g": false,
++  "iot-5g": false,
++  "iot-24g": false,
++  vpn: false,
++  wireless: false,
++  "cat-personal": false,
++  "cat-media": false,
++  "cat-iot": false,
+ };
+ 
+ /** Access points and their groups have keys of their own, so every saved boolean counts, not just the defaults. */
+@@ -129,24 +129,29 @@ export function readStored(key: string): string | null {
+   }
+ }
+ 
+-export function classifyDeviceCategory(c: Pick<ClientDevice, "kind" | "alias" | "name">): {
++export function classifyDeviceCategory(c: Pick<ClientDevice, "kind" | "alias" | "name" | "mac" | "hostname" | "band">): {
+   key: DeviceCategoryKey;
+   label: string;
+   color: string;
+   icon: "personal" | "media" | "iot";
+ } {
+-  if (PERSONAL_KINDS.has(c.kind)) {
+-    return { key: "cat-personal", label: tr("个人终端"), color: "var(--u5-blue)", icon: "personal" };
++  const label = `${c.alias || ""} ${c.name || ""} ${c.hostname || ""}`.toLowerCase();
++  const mac = (c.mac || "").toUpperCase();
++  // Explicit IoT / ESP8266 / ESP32 / smart home OUIs & hostnames (override generic fallback kind)
++  if (
++    /(lwip|midea|haier|uplus|camera|ipcam|chuangmi|esp|tuya|xiaomi.*plug|sensor|switch|ac_)/.test(label) ||
++    /^(F4:CF:A2|8C:AA:B5|DC:4F:22|48:3F:DA|E8:DB:84|8C:3F:44|60:B0:2B|60:7E:A4|44:E6:4A|F8:17:2D)/.test(mac)
++  ) {
++    return { key: "cat-iot", label: tr("智能家居 IoT"), color: "var(--u5-warn)", icon: "iot" };
+   }
+-  if (MEDIA_KINDS.has(c.kind)) {
++  if (/(apple tv|homepod|电视|投影|小爱|音箱|soundbox|miaisoundbox|xbox|ps5|switch|android-53ea2daf)/.test(label) || MEDIA_KINDS.has(c.kind)) {
+     return { key: "cat-media", label: tr("影音与音箱"), color: "var(--u5-blue)", icon: "media" };
+   }
+-  const label = `${c.alias || ""} ${c.name || ""}`.toLowerCase();
+-  if (/(iphone|ipad|macbook|mac\b|redmi|pixel|watch|手机|电脑|笔记本|小米\s*1[0-9])/.test(label)) {
++  if (/(iphone|ipad|macbook|mac\b|redmi|oppo|rong-yao|huawei|pixel|watch|手机|电脑|笔记本|小米\s*1[0-9])/.test(label)) {
+     return { key: "cat-personal", label: tr("个人终端"), color: "var(--u5-blue)", icon: "personal" };
+   }
+-  if (/(apple tv|homepod|电视|投影|小爱|音箱|xbox|ps5|switch)/.test(label)) {
+-    return { key: "cat-media", label: tr("影音与音箱"), color: "var(--u5-blue)", icon: "media" };
++  if (PERSONAL_KINDS.has(c.kind) && c.band !== "2.4g") {
++    return { key: "cat-personal", label: tr("个人终端"), color: "var(--u5-blue)", icon: "personal" };
+   }
+   return { key: "cat-iot", label: tr("智能家居 IoT"), color: "var(--u5-warn)", icon: "iot" };
+ }
+diff --git a/src/types/network.ts b/src/types/network.ts
+index 8e6f6d7..3e5cc38 100644
+--- a/src/types/network.ts
++++ b/src/types/network.ts
+@@ -351,7 +351,7 @@ export interface StorageDrive {
+   name: string;
+   model: string;
+   busType: "Built-in" | "External";
+-  interface: "M.2 NVMe" | "Internal SATA 3.0" | "USB 3.0 (nofail)";
++  interface: "M.2 NVMe" | "Internal SATA 3.0" | "USB 3.0 (nofail)" | "eMMC";
+   mountPoint: string;
+   filesystem: string;
+   role: string;
