@@ -1,0 +1,54 @@
+# Official ImmortalWrt (master) build workflow for JDCloud RE-SS-01 (no onboard WiFi)
+name: IPQ60XX-OFFICIAL
+
+on:
+  workflow_dispatch:
+    inputs:
+      COMMIT:
+        description: '可选：锁定官方 immortalwrt/master 的指定 commit SHA（留空则编译最新 master）'
+        required: false
+        type: string
+      PACKAGE:
+        description: '手动调整插件包，多个请用\n符号隔开。'
+        required: false
+        type: string
+      TEST:
+        description: '仅输出配置文件，不编译固件（首次建议先勾选验证 .config）。'
+        default: 'false'
+        required: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ${{github.workflow}}-${{github.ref}}
+  cancel-in-progress: false
+
+jobs:
+  config:
+    name: ${{matrix.CONFIG}}
+    strategy:
+      fail-fast: false
+      matrix:
+        CONFIG: [IPQ60XX-OFFICIAL-WIFI-NO]
+        SOURCE: [immortalwrt/immortalwrt]
+        BRANCH: [master]
+
+    uses: ./.github/workflows/WRT-CORE.yml
+    secrets: inherit
+    with:
+      WRT_CONFIG: ${{matrix.CONFIG}}
+      WRT_THEME: argon
+      WRT_NAME: OWRT
+      WRT_SSID: OWRT
+      WRT_WORD: password
+      WRT_IP: 10.10.10.1
+      WRT_PW: 无
+      WRT_REPO: https://github.com/${{matrix.SOURCE}}.git
+      WRT_BRANCH: ${{matrix.BRANCH}}
+      WRT_COMMIT: ${{inputs.COMMIT}}
+      WRT_SOURCE: ${{matrix.SOURCE}}
+      WRT_PACKAGE: ${{inputs.PACKAGE}}
+      WRT_TEST: ${{inputs.TEST}}

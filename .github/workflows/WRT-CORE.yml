@@ -31,6 +31,9 @@ on:
       WRT_BRANCH:
         required: true
         type: string
+      WRT_COMMIT:
+        required: false
+        type: string
       WRT_SOURCE:
         required: true
         type: string
@@ -60,6 +63,7 @@ env:
   WRT_PW: ${{inputs.WRT_PW}}
   WRT_REPO: ${{inputs.WRT_REPO}}
   WRT_BRANCH: ${{inputs.WRT_BRANCH}}
+  WRT_COMMIT: ${{inputs.WRT_COMMIT}}
   WRT_SOURCE: ${{inputs.WRT_SOURCE}}
   WRT_PACKAGE: ${{inputs.WRT_PACKAGE}}
   WRT_TEST: ${{inputs.WRT_TEST}}
@@ -105,6 +109,14 @@ jobs:
       - name: Clone Code
         run: |
           git clone --depth=300 --single-branch --branch $WRT_BRANCH $WRT_REPO ./wrt/
+
+          if [ -n "${WRT_COMMIT:-}" ]; then
+            echo "Pinning upstream source to commit: $WRT_COMMIT"
+            if ! git -C ./wrt/ cat-file -e "${WRT_COMMIT}^{commit}" 2>/dev/null; then
+              git -C ./wrt/ fetch --depth=1 origin "$WRT_COMMIT" || git -C ./wrt/ fetch --unshallow origin
+            fi
+            git -C ./wrt/ checkout -q "$WRT_COMMIT"
+          fi
 
           cd ./wrt/ && echo "WRT_HASH=$(git log -1 --pretty=format:'%h')" >> $GITHUB_ENV
 
@@ -302,6 +314,13 @@ jobs:
         if: env.WRT_TEST != 'true'
         run: |
           $GITHUB_WORKSPACE/Scripts/BuildHomeLabOS.sh
+
+      - name: Preload OpenClash Core
+        if: env.WRT_TEST != 'true'
+        env:
+          GH_TOKEN: ${{github.token}}
+        run: |
+          $GITHUB_WORKSPACE/Scripts/PreloadOpenClashCore.sh
 
       - name: Download Packages
         if: env.WRT_TEST != 'true'
