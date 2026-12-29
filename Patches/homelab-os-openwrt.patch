@@ -4182,16 +4182,23 @@ index 0000000..4ac2de5
 +  );
 +}
 diff --git a/src/components/HardwareGlyph.tsx b/src/components/HardwareGlyph.tsx
-index c464330..35b12e3 100644
+index c464330..e3ab3e3 100644
 --- a/src/components/HardwareGlyph.tsx
 +++ b/src/components/HardwareGlyph.tsx
-@@ -1,5 +1,4 @@
+@@ -1,11 +1,11 @@
  import { tr } from "../i18n/index.ts";
 -import { N150Chassis } from "./N150Chassis";
  import type { DeviceKind, EthernetPort } from "../types/network";
  
  export type GlyphKind =
-@@ -172,7 +171,7 @@ const RD15_GEOM = (() => {
+   | "isp"
+   | "gateway"
+   | "ap"
++  | "pve-host"
+   | "mesh"
+   | "proxy-node"
+   | "docker"
+@@ -172,7 +172,7 @@ const RD15_GEOM = (() => {
   */
  export function HardwareGlyph({
    kind,
@@ -4200,34 +4207,60 @@ index c464330..35b12e3 100644
    size = "md",
  }: {
    kind: GlyphKind;
-@@ -219,117 +218,33 @@ export function HardwareGlyph({
+@@ -201,136 +201,98 @@ export function HardwareGlyph({
+       /* ==================== NETWORK HARDWARE ==================== */
+       case "isp":
+         return (
+-          <svg viewBox="0 0 256 256" fill="none" className="h-11 w-11 drop-shadow-[0_2px_4px_rgba(0,111,255,0.2)]" aria-label={tr("中国电信")}>
++          <svg viewBox="0 0 64 64" fill="none" className="h-11 w-11 drop-shadow-[0_4px_10px_rgba(14,116,244,0.28)]" aria-label={tr("互联网")}>
+             <defs>
+-              <linearGradient id="hgCtMain" x1="36" y1="24" x2="216" y2="224" gradientUnits="userSpaceOnUse">
+-                <stop offset="0%" stopColor="#0095FF" />
+-                <stop offset="52%" stopColor="#0066D6" />
+-                <stop offset="100%" stopColor="#0047A8" />
+-              </linearGradient>
+-              <linearGradient id="hgCtRibbon" x1="20" y1="108" x2="236" y2="28" gradientUnits="userSpaceOnUse">
+-                <stop offset="0%" stopColor="#004CB0" />
+-                <stop offset="48%" stopColor="#0084F4" />
+-                <stop offset="100%" stopColor="#19A8FF" />
+-              </linearGradient>
++              <radialGradient id="hgWanSphere" cx="34%" cy="28%" r="72%">
++                <stop offset="0%" stopColor="#7dd3fc" />
++                <stop offset="35%" stopColor="#38bdf8" />
++                <stop offset="72%" stopColor="#2563eb" />
++                <stop offset="100%" stopColor="#1e3a8a" />
++              </radialGradient>
++              <radialGradient id="hgWanSpec" cx="32%" cy="24%" r="36%">
++                <stop offset="0%" stopColor="#ffffff" stopOpacity="0.65" />
++                <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
++              </radialGradient>
+             </defs>
+-            <path fill="url(#hgCtRibbon)" d="M90 31C56 40 20 68 20 96C20 120 52 134 98 128C152 121 236 90 236 47C236 25 210 14 172 15C192 24 202 36 196 50C188 70 140 94 96 97C68 99 54 90 56 76C58 61 73 46 92 38L90 31Z" />
+-            <path fill="url(#hgCtMain)" d="M164 47C158 26 144 16 128 17C108 18 92 42 86 82C80 124 84 174 96 204C106 226 128 232 148 218C164 206 174 182 178 148L158 146C153 172 145 188 135 191C124 194 118 180 116 154C114 125 117 85 124 62C129 45 137 39 144 43C149 46 152 51 155 55L164 47Z" />
++            <circle cx="32" cy="32" r="22" fill="url(#hgWanSphere)" />
++            <ellipse cx="32" cy="32" rx="9.5" ry="21.5" stroke="#e0f2fe" strokeOpacity="0.72" strokeWidth="1.5" />
++            <ellipse cx="32" cy="32" rx="18" ry="21.5" stroke="#e0f2fe" strokeOpacity="0.32" strokeWidth="1.1" />
++            <path d="M10.5 32h43" stroke="#e0f2fe" strokeOpacity="0.72" strokeWidth="1.4" />
++            <path d="M13.5 22.5c5.8 3.2 12.1 4.8 18.5 4.8s12.7-1.6 18.5-4.8" stroke="#e0f2fe" strokeOpacity="0.62" strokeWidth="1.3" />
++            <path d="M13.5 41.5c5.8-3.2 12.1-4.8 18.5-4.8s12.7 1.6 18.5 4.8" stroke="#e0f2fe" strokeOpacity="0.62" strokeWidth="1.3" />
++            <circle cx="32" cy="32" r="22" fill="url(#hgWanSpec)" />
++            <circle cx="40.5" cy="24.5" r="2.2" fill="#e0f2fe" />
++            <circle cx="24" cy="38.5" r="1.7" fill="#bae6fd" />
++            <circle cx="32" cy="32" r="22" stroke="#60a5fa" strokeOpacity="0.45" strokeWidth="1" />
            </svg>
          );
  
 -      case "gateway":
 -        return <N150Chassis size={{xs:27, sm:35, md:86, lg:132}[size]} ports={ports} />;
-+      case "gateway": {
-+        const px = { xs: 28, sm: 36, md: 76, lg: 120 }[size];
-+        return (
-+          <img
-+            src="/router-jdy.png"
-+            alt="JDCloud RE-SS-01"
-+            style={{ height: px, width: "auto" }}
-+            className="select-none object-contain drop-shadow-[0_4px_10px_rgba(15,23,42,0.18)]"
-+            draggable={false}
-+          />
-+        );
-+      }
- 
-       case "ap":
+-
+-      case "ap":
 -      case "router-ap":
 -        // Xiaomi Router BE6500 Pro (RD08): exact 3D-projected 70 x 300 x 250 mm rectangular monolith
-+      case "router-ap": {
-+        void BE6500_GEOM;
-+        const px = { xs: 28, sm: 36, md: 76, lg: 120 }[size];
++      case "pve-host":
          return (
 -          <svg viewBox="0 0 64 64" className="h-11 w-11 drop-shadow-[0_4px_8px_rgba(15,23,42,0.34)]">
--            <defs>
++          <svg viewBox="0 0 64 64" fill="none" className="h-11 w-11 drop-shadow-[0_5px_10px_rgba(15,23,42,0.28)]" aria-label="PVE 宿主机">
+             <defs>
 -              <linearGradient id="hgBe6500Side" x1="0" y1="0" x2="1" y2="0.15">
 -                <stop offset="0%" stopColor="#323845" />
 -                <stop offset="30%" stopColor="#1f242d" />
@@ -4236,7 +4269,10 @@ index c464330..35b12e3 100644
 -              <linearGradient id="hgBe6500Top" x1="0" y1="0" x2="1" y2="0.5">
 -                <stop offset="0%" stopColor="#525b6c" />
 -                <stop offset="100%" stopColor="#232833" />
--              </linearGradient>
++              <linearGradient id="hgPveTop" x1="0" y1="0" x2="1" y2="1">
++                <stop offset="0%" stopColor="#64748b" />
++                <stop offset="100%" stopColor="#334155" />
+               </linearGradient>
 -              <linearGradient id="hgBe6500Front" x1="0" y1="0" x2="1" y2="0">
 -                <stop offset="0%" stopColor="#252b35" />
 -                <stop offset="48%" stopColor="#444d5c" />
@@ -4247,14 +4283,20 @@ index c464330..35b12e3 100644
 -                <stop offset="42%" stopColor="#e2e8f0" stopOpacity="0.30" />
 -                <stop offset="68%" stopColor="#ffffff" stopOpacity="0.05" />
 -                <stop offset="100%" stopColor="#000000" stopOpacity="0.24" />
--              </linearGradient>
++              <linearGradient id="hgPveFront" x1="0" y1="0" x2="0" y2="1">
++                <stop offset="0%" stopColor="#334155" />
++                <stop offset="100%" stopColor="#0f172a" />
+               </linearGradient>
 -              <linearGradient id="hgBe6500Glow" x1="0" y1="0" x2="0" y2="1">
 -                <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
 -                <stop offset="30%" stopColor="#f8fafc" stopOpacity="0.85" />
 -                <stop offset="70%" stopColor="#e2e8f0" stopOpacity="0.50" />
 -                <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
--              </linearGradient>
--            </defs>
++              <linearGradient id="hgPveSide" x1="0" y1="0" x2="1" y2="1">
++                <stop offset="0%" stopColor="#1e293b" />
++                <stop offset="100%" stopColor="#0b1120" />
+               </linearGradient>
+             </defs>
 -            {/* Slim recessed floating pedestal base */}
 -            <polygon points={BE6500_GEOM.baseFront} fill="#2a303c" stroke="#475569" strokeWidth="0.4" />
 -            <polygon points={BE6500_GEOM.baseSide} fill="#141820" stroke="#394252" strokeWidth="0.4" />
@@ -4328,7 +4370,45 @@ index c464330..35b12e3 100644
 -            >
 -              XIAOMI
 -            </text>
--          </svg>
++            {/* Isometric compact server chassis */}
++            <polygon points="32,12 54,21 32,30 10,21" fill="url(#hgPveTop)" stroke="#94a3b8" strokeOpacity="0.45" strokeWidth="0.7" />
++            {/* Top vents */}
++            <path d="M22,19 L34,14 M26,20.8 L38,15.8 M30,22.6 L42,17.6" stroke="#0f172a" strokeOpacity="0.45" strokeWidth="1.2" strokeLinecap="round" />
++            {/* Left front face */}
++            <polygon points="10,21 32,30 32,51 10,42" fill="url(#hgPveFront)" stroke="#475569" strokeOpacity="0.6" strokeWidth="0.7" />
++            {/* Right side face */}
++            <polygon points="32,30 54,21 54,42 32,51" fill="url(#hgPveSide)" stroke="#334155" strokeOpacity="0.7" strokeWidth="0.7" />
++            {/* Drive bays / virtualization slots */}
++            <path d="M14,29 L28,34.8" stroke="#475569" strokeOpacity="0.75" strokeWidth="1.1" strokeLinecap="round" />
++            <path d="M14,34 L28,39.8" stroke="#475569" strokeOpacity="0.75" strokeWidth="1.1" strokeLinecap="round" />
++            <path d="M14,39 L28,44.8" stroke="#475569" strokeOpacity="0.75" strokeWidth="1.1" strokeLinecap="round" />
++            {/* Cooling fins on right side */}
++            <path d="M36,33 V46 M40,31.3 V44.3 M44,29.6 V42.6 M48,27.9 V40.9" stroke="#334155" strokeWidth="1.1" strokeLinecap="round" />
++            {/* Proxmox-style subtle orange power LED + green drive LEDs */}
++            <circle cx="27.2" cy="44.4" r="1.45" fill="#fb923c" />
++            <circle cx="15.2" cy="29.5" r="0.95" fill="#34d399" />
++            <circle cx="15.2" cy="34.5" r="0.95" fill="#34d399" />
+           </svg>
+         );
+ 
++      case "gateway": {
++        const px = { xs: 28, sm: 36, md: 76, lg: 120 }[size];
++        return (
++          <img
++            src="/router-jdy.png"
++            alt="JDCloud RE-SS-01"
++            style={{ height: px, width: "auto" }}
++            className="select-none object-contain drop-shadow-[0_4px_10px_rgba(15,23,42,0.18)]"
++            draggable={false}
++          />
++        );
++      }
++
++      case "ap":
++      case "router-ap": {
++        void BE6500_GEOM;
++        const px = { xs: 28, sm: 36, md: 76, lg: 120 }[size];
++        return (
 +          <img
 +            src="/ap-zte.png"
 +            alt="ZTE AX5400 Pro"
@@ -4336,11 +4416,12 @@ index c464330..35b12e3 100644
 +            className="select-none object-contain drop-shadow-[0_4px_10px_rgba(15,23,42,0.16)]"
 +            draggable={false}
 +          />
-         );
++        );
 +      }
- 
++
        case "mesh":
        case "mesh-ap":
+         // Xiaomi Router BE3600 (RD15): vertical back wall flush with 4 vertical ribbed antennas, slanted front faceplate
 diff --git a/src/components/UniFiFlowTopology.tsx b/src/components/UniFiFlowTopology.tsx
 index 4657a1e..be61d12 100644
 --- a/src/components/UniFiFlowTopology.tsx
@@ -5176,8 +5257,35 @@ index ee5d338..786ffb6 100644
            </div>
            <span className="u5-mono text-[length:var(--u5-fs-xs)] text-[var(--u5-ink-3)]">
              {tr("运行 {0}", fmtUptimeZh(snap.router.uptimeSec))}
+diff --git a/src/features/topology/TopologyNodeOverlay.tsx b/src/features/topology/TopologyNodeOverlay.tsx
+index 2cf6771..49f908c 100644
+--- a/src/features/topology/TopologyNodeOverlay.tsx
++++ b/src/features/topology/TopologyNodeOverlay.tsx
+@@ -10,13 +10,12 @@ import {
+   IconWifi as Wifi,
+ } from "../../components/v5/KubaiIcons";
+ import type { NetworkSnapshot } from "../../types/network";
+-import { IspCarrierLogo } from "../../components/IspCarrierLogo";
+ import { HardwareGlyph as UnifiedHardwareGlyph } from "../../components/HardwareGlyph";
+ import { rateLabel, type TopoNode } from "./topologyGraph";
+ 
+ function TopologyNodeGlyph({
+   kind,
+-  carrierId,
++  carrierId: _carrierId,
+   ports,
+   badge,
+   badgeColor,
+@@ -62,7 +61,6 @@ function TopologyNodeGlyph({
+       </div>
+     );
+   }
+-  if (kind === "isp" && carrierId !== "telecom") return <IspCarrierLogo carrierId={carrierId} size={40} />;
+   return <UnifiedHardwareGlyph kind={kind} ports={ports} size="md" />;
+ }
+ 
 diff --git a/src/features/topology/topologyBuilders.ts b/src/features/topology/topologyBuilders.ts
-index 1d0d914..7baed94 100644
+index 1d0d914..0d5f89a 100644
 --- a/src/features/topology/topologyBuilders.ts
 +++ b/src/features/topology/topologyBuilders.ts
 @@ -73,7 +73,14 @@ function partitionByApNodes(
@@ -5207,7 +5315,25 @@ index 1d0d914..7baed94 100644
      badgeColor: "var(--u5-blue)",
      badgeIcon: "wired",
      kind: "ssid",
-@@ -222,7 +229,12 @@ function makeClientNode(c: ClientDevice, x: number, y: number, withLinkSubtitle:
+@@ -190,13 +197,16 @@ function makeSsidNode(x: number, y: number, group: LivingBucketModel, online: bo
+ }
+ 
+ function makeApNode(branch: ApBranchModel, x: number, y: number): TopoNode {
++  const isPve =
++    branch.ap.id === "pve-host" ||
++    /proxmox|\bpve\b/i.test(`${branch.ap.model || ""} ${branch.ap.name || ""}`);
+   return {
+     id: branch.ap.id,
+     x,
+     y,
+     title: branch.ap.name || branch.ap.id,
+     subtitle: branch.ap.location || undefined,
+-    kind: branch.isMesh ? "mesh" : "ap",
++    kind: isPve ? "pve-host" : branch.isMesh ? "mesh" : "ap",
+     rxMbps: branch.rxMbps,
+     txMbps: branch.txMbps,
+     online: branch.ap.online,
+@@ -222,7 +232,12 @@ function makeClientNode(c: ClientDevice, x: number, y: number, withLinkSubtitle:
  }
  
  function buildOrientedGraph(input: BuildGraphInput, isVertical: boolean) {
@@ -5222,7 +5348,7 @@ index 1d0d914..7baed94 100644
    const outEdges: TopoEdge[] = [];
    const totalDown = snap.router.wan1DownMbps;
 diff --git a/src/features/topology/topologyTypes.ts b/src/features/topology/topologyTypes.ts
-index 2b77234..945c037 100644
+index 2b77234..14a3674 100644
 --- a/src/features/topology/topologyTypes.ts
 +++ b/src/features/topology/topologyTypes.ts
 @@ -8,17 +8,17 @@ export type SsidBucketKey = "wired" | "band-5g" | "band-24g" | "iot-5g" | "iot-2
@@ -5254,6 +5380,15 @@ index 2b77234..945c037 100644
  };
  
  /** Access points and their groups have keys of their own, so every saved boolean counts, not just the defaults. */
+@@ -41,7 +41,7 @@ export interface TopoNode {
+   badge?: string;
+   badgeColor?: string;
+   badgeIcon?: "personal" | "media" | "iot" | "wired" | "wifi";
+-  kind: "isp" | "gateway" | "ap" | "mesh" | "ssid" | DeviceKind;
++  kind: "isp" | "gateway" | "ap" | "pve-host" | "mesh" | "ssid" | DeviceKind;
+   carrierId?: string;
+   rxMbps?: number;
+   txMbps?: number;
 @@ -129,24 +129,29 @@ export function readStored(key: string): string | null {
    }
  }
