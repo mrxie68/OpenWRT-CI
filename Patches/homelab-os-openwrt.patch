@@ -110,7 +110,7 @@ index 1bf6994..35b248a 100644
  	return nil
  }
 diff --git a/agent/collect_ports.go b/agent/collect_ports.go
-index a2bba44..e82959e 100644
+index a2bba44..79a42e1 100644
 --- a/agent/collect_ports.go
 +++ b/agent/collect_ports.go
 @@ -1,7 +1,6 @@
@@ -121,7 +121,7 @@ index a2bba44..e82959e 100644
  	"os"
  	"path/filepath"
  	"strconv"
-@@ -25,10 +24,20 @@ type rawPortRead struct {
+@@ -25,10 +24,21 @@ type rawPortRead struct {
  }
  
  func readSysfsPorts() ([]rawPortRead, map[string]bool) {
@@ -129,16 +129,17 @@ index a2bba44..e82959e 100644
 -	present := make(map[string]bool, 6)
 -	for i := 0; i < 6; i++ {
 -		name := fmt.Sprintf("eth%d", i)
-+	candidates := []string{"eth0", "eth1", "eth2", "eth3", "eth4", "eth5"}
-+	hasEth := false
-+	for _, name := range candidates {
++	dsaCandidates := []string{"wan", "lan1", "lan2", "lan3", "lan4"}
++	hasDSA := false
++	for _, name := range dsaCandidates {
 +		if _, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
-+			hasEth = true
++			hasDSA = true
 +			break
 +		}
 +	}
-+	if !hasEth {
-+		candidates = []string{"wan", "lan1", "lan2", "lan3", "lan4"}
++	candidates := dsaCandidates
++	if !hasDSA {
++		candidates = []string{"eth0", "eth1", "eth2", "eth3", "eth4", "eth5"}
 +	}
 +	reads := make([]rawPortRead, 0, len(candidates))
 +	present := make(map[string]bool, len(candidates))
@@ -146,7 +147,7 @@ index a2bba44..e82959e 100644
  		base := filepath.Join("/sys/class/net", name)
  		if _, err := os.Stat(base); err != nil {
  			continue
-@@ -81,7 +90,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+@@ -81,7 +91,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
  			delete(a.rates.prevPortSamples, k)
  		}
  	}
@@ -155,7 +156,7 @@ index a2bba44..e82959e 100644
  		a.rates.wanRatePending = true
  	}
  	for _, rd := range reads {
-@@ -92,7 +101,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+@@ -92,7 +102,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
  		if linkUp {
  			if prev, ok := a.rates.prevPortSamples[rd.name]; ok {
  				dt := rd.sampleAt.Sub(prev.ts).Seconds()
@@ -164,7 +165,7 @@ index a2bba44..e82959e 100644
  					if dt > 0.2 && prev.rxValid && prev.txValid && rd.rxOK && rd.txOK {
  						nextRates := appendRate(a.rates.wanRates, rd.sampleAt, dt, rd.txB, rd.rxB, prev.txB, prev.rxB)
  						a.rates.wanRates = nextRates
-@@ -115,7 +124,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+@@ -115,7 +125,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
  					rxMbps = round3(float64(rxDelta) * 8.0 / 1e6 / dt)
  					txMbps = round3(float64(txDelta) * 8.0 / 1e6 / dt)
  				}
@@ -173,7 +174,7 @@ index a2bba44..e82959e 100644
  				// First sample after startup, disconnect, or vanish establishes baseline only.
  				a.rates.wanRatePending = true
  			}
-@@ -133,7 +142,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
+@@ -133,7 +143,7 @@ func applyPortReads(a *Agent, reads []rawPortRead, present map[string]bool, now
  		} else {
  			// Link down: drop baseline so no rates are reported while down and reconnection re-baselines cleanly
  			delete(a.rates.prevPortSamples, rd.name)
