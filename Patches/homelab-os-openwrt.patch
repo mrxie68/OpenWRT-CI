@@ -971,7 +971,7 @@ index 0863cb6..4bfc949 100644
  			role: site.StorageMounts.OverlayRole, tempC: nvmeTemp, state: "active",
  		})
 diff --git a/agent/internal/model/telemetry.go b/agent/internal/model/telemetry.go
-index 90e5537..549fb68 100644
+index 90e5537..77e544d 100644
 --- a/agent/internal/model/telemetry.go
 +++ b/agent/internal/model/telemetry.go
 @@ -186,6 +186,7 @@ type ClientTelemetry struct {
@@ -982,6 +982,14 @@ index 90e5537..549fb68 100644
  	HistoryRx     []float64 `json:"historyRx,omitempty"`
  	HistoryTx     []float64 `json:"historyTx,omitempty"`
  }
+@@ -213,6 +214,7 @@ type MihomoFlow struct {
+ 	ID           string  `json:"id"`
+ 	Time         string  `json:"time"`
+ 	SourceIP     string  `json:"sourceIp"`
++	ClientName   string  `json:"clientName,omitempty"`
+ 	Host         string  `json:"host"`
+ 	Port         int     `json:"port"`
+ 	Network      string  `json:"network"`
 diff --git a/agent/internal/policy/device_kernel.go b/agent/internal/policy/device_kernel.go
 index 0cd5ab6..6926d4c 100644
 --- a/agent/internal/policy/device_kernel.go
@@ -1550,11 +1558,27 @@ index 8b2a29f..c1acd85 100644
 +	})
  }
 diff --git a/agent/telemetry.go b/agent/telemetry.go
-index d464054..281fe93 100644
+index d464054..e983a56 100644
 --- a/agent/telemetry.go
 +++ b/agent/telemetry.go
-@@ -180,6 +180,69 @@ func (a *Agent) publishTelemetryLocked() {
+@@ -178,8 +178,85 @@ func (a *Agent) publishTelemetryLocked() {
+ 			c.RxMbps = max(summary.ClientRxMbps[c.MAC], summary.ClientRxMbps[c.IP], c.RxMbps)
+ 			c.TxMbps = max(summary.ClientTxMbps[c.MAC], summary.ClientTxMbps[c.IP], c.TxMbps)
  		}
++		if len(mihomo.Flows) > 0 {
++			a.clients.mu.Lock()
++			ipNames := a.clients.ipToName
++			flowsCopy := append([]MihomoFlow(nil), mihomo.Flows...)
++			for i := range flowsCopy {
++				if flowsCopy[i].ClientName == "" && flowsCopy[i].SourceIP != "" {
++					if name := ipNames[flowsCopy[i].SourceIP]; name != "" {
++						flowsCopy[i].ClientName = name
++					}
++				}
++			}
++			a.clients.mu.Unlock()
++			mihomo.Flows = flowsCopy
++		}
  	}
  	ports := a.readPorts()
 +	if ac := readOpenClashACCached(); ac.active {
@@ -5061,7 +5085,7 @@ index 50fadf5..caab29d 100644
      </div>
    );
 diff --git a/src/engine/normalize/baseSnapshot.ts b/src/engine/normalize/baseSnapshot.ts
-index 9231a7a..9d2c73d 100644
+index 9231a7a..c576e46 100644
 --- a/src/engine/normalize/baseSnapshot.ts
 +++ b/src/engine/normalize/baseSnapshot.ts
 @@ -245,6 +245,7 @@ export interface LiveTelemetryPayload {
@@ -5072,7 +5096,15 @@ index 9231a7a..9d2c73d 100644
      historyRx?: number[];
      historyTx?: number[];
    }>;
-@@ -379,10 +380,10 @@ export function defaultPortMeta(
+@@ -299,6 +300,7 @@ export interface LiveTelemetryPayload {
+       id: string;
+       time: string;
+       sourceIp: string;
++      clientName?: string;
+       host: string;
+       port: number;
+       network: string;
+@@ -379,10 +381,10 @@ export function defaultPortMeta(
    peerName?: string,
    wanOnline?: boolean
  ): Pick<EthernetPort, "role" | "label" | "connectedTo" | "zone" | "vlanLabel" | "cableNote"> {
@@ -5085,7 +5117,7 @@ index 9231a7a..9d2c73d 100644
        connectedTo: wanOnline ? tr("上联 WAN (PPPoE)") : undefined,
        zone: "external",
        vlanLabel: "WAN",
-@@ -448,8 +449,8 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
+@@ -448,8 +450,8 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
      wanOnline: false,
      scenario: "normal",
      router: {
@@ -5096,7 +5128,7 @@ index 9231a7a..9d2c73d 100644
        osVersion: "OpenWrt",
        kernelVersion: "",
        gatewayIp: inferGatewayIp(),
-@@ -475,7 +476,7 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
+@@ -475,7 +477,7 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
        proxyRates: [],
        path: [],
        online: false,
@@ -5119,7 +5151,7 @@ index 18144a1..c19e002 100644
        blockedAdsToday: 0,
      });
 diff --git a/src/engine/normalize/mergeTelemetry.ts b/src/engine/normalize/mergeTelemetry.ts
-index 8e87f4c..a38afaa 100644
+index 8e87f4c..ff01699 100644
 --- a/src/engine/normalize/mergeTelemetry.ts
 +++ b/src/engine/normalize/mergeTelemetry.ts
 @@ -48,7 +48,7 @@ export function mergeLiveTelemetry(
@@ -5148,6 +5180,15 @@ index 8e87f4c..a38afaa 100644
        mountPoint: mount,
        filesystem: (typeof d.filesystem === "string" && d.filesystem) || "ext4",
        role: (typeof d.role === "string" && d.role) || device,
+@@ -362,7 +363,7 @@ export function mergeLiveTelemetry(
+       controllable: canCloseFlow(f),
+       time: typeof f.time === "string" ? f.time : "",
+       clientId: cli?.id || sourceIp,
+-      clientName: cli ? cli.alias || cli.name : sourceIp,
++      clientName: cli ? cli.alias || cli.name : f.clientName || sourceIp,
+       clientIp: sourceIp,
+       destination: host,
+       port: portNum !== undefined ? portNum : 0,
 diff --git a/src/features/clients/ClientDetailView.tsx b/src/features/clients/ClientDetailView.tsx
 index 01be076..08f02cd 100644
 --- a/src/features/clients/ClientDetailView.tsx
