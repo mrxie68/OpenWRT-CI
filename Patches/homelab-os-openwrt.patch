@@ -544,6 +544,139 @@ index 0000000..106c57c
 +	_ = conn.Close()
 +	return true
 +}
+diff --git a/agent/db_bridge.go b/agent/db_bridge.go
+index 1ce4e08..f251dee 100644
+--- a/agent/db_bridge.go
++++ b/agent/db_bridge.go
+@@ -2,22 +2,26 @@ package main
+ 
+ import (
+ 	"homelab-agent/internal/bridge"
++	hw "homelab-agent/internal/hardware"
+ 	"homelab-agent/internal/store"
+ 	"homelab-agent/internal/traffic"
++	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ type dbBridge struct{ a *Agent }
+ 
+ func (a *Agent) bh() bridge.Host {
+ 	return bridge.Host{
+-		DataDir:        a.life.cfg.DataDir,
+-		DB:             a.sub.db,
+-		Traffic:        bridge.UnwrapPtr(a.sub.traffic, func(t *TrafficCollector) *traffic.Collector { return t.Collector }),
+-		Audit:          bridge.UnwrapPtr(a.sub.audit, func(s *ClientAuditStore) *traffic.ClientAuditStore { return s.ClientAuditStore }),
+-		BaseContext:    a.agentBaseContext,
+-		SnapshotIPMaps: func() (ms, ms) { return bridge.CloneIPMaps(&a.clients.mu, a.clients.ipToMac, a.clients.macToIPv4) },
+-		LookupIPToMAC:  func(ip string) string { return bridge.LookupIP(&a.clients.mu, a.clients.ipToMac, ip) },
++		DataDir:              a.life.cfg.DataDir,
++		DB:                   a.sub.db,
++		Traffic:              bridge.UnwrapPtr(a.sub.traffic, func(t *TrafficCollector) *traffic.Collector { return t.Collector }),
++		Audit:                bridge.UnwrapPtr(a.sub.audit, func(s *ClientAuditStore) *traffic.ClientAuditStore { return s.ClientAuditStore }),
++		BaseContext:          a.agentBaseContext,
++		SnapshotIPMaps:       func() (ms, ms) { return bridge.CloneIPMaps(&a.clients.mu, a.clients.ipToMac, a.clients.macToIPv4) },
++		LookupIPToMAC:        func(ip string) string { return bridge.LookupIP(&a.clients.mu, a.clients.ipToMac, ip) },
++		LookupPortThroughput: a.lookupPortThroughput,
+ 		SetSparklines: func(sp map[string]store.ClientSparkline) {
+ 			bridge.SetLocked(&a.clients.mu, &a.clients.clientSparklines, sp)
+ 		},
+@@ -49,3 +53,94 @@ func (b dbBridge) wireSQLiteHooks() {
+ 		b.a.sub.traffic.onSeal, b.a.sub.traffic.hourLoader = s, l
+ 	}, func(e func([]ClientEvent)) { b.a.sub.audit.onEvents = e })
+ }
++
++func (a *Agent) lookupPortThroughput(mac, ip, window string, now time.Time) (store.ClientThroughputResponse, bool) {
++	if a.sub.portHistory == nil {
++		return store.ClientThroughputResponse{}, false
++	}
++	portID := a.siteConfig().APUplinkPort(mac, ip)
++	if portID == "" {
++		return store.ClientThroughputResponse{}, false
++	}
++	hist := a.sub.portHistory.Snapshot()
++	var seriesPoints []hw.PortHistoryPoint
++	found := false
++	for _, s := range hist.Ports {
++		if strings.ToLower(s.ID) == portID {
++			seriesPoints = s.Points
++			found = true
++			break
++		}
++	}
++	if !found || len(seriesPoints) == 0 {
++		return store.ClientThroughputResponse{}, false
++	}
++	stepSec := hist.StepSec
++	if stepSec <= 0 {
++		stepSec = 300
++	}
++	var winSec int64
++	switch window {
++	case "1h":
++		winSec = 3600
++	case "6h":
++		winSec = 6 * 3600
++	case "7d":
++		winSec = 7 * 86400
++	case "30d":
++		winSec = 30 * 86400
++	case "90d":
++		winSec = 90 * 86400
++	default:
++		window = "24h"
++		winSec = 86400
++	}
++	cutoff := now.Unix() - winSec
++	pts := make([]store.ClientThroughputPoint, 0, len(seriesPoints))
++	var totalDown, totalUp uint64
++	var peakDown, peakUp float64
++	for _, pt := range seriesPoints {
++		if pt.Ts < cutoff {
++			continue
++		}
++		// Gateway TX = node downstream (down), gateway RX = node upstream (up)
++		downBytes := pt.TxBytes
++		upBytes := pt.RxBytes
++		downMbps := round3(float64(downBytes) * 8.0 / 1e6 / float64(stepSec))
++		upMbps := round3(float64(upBytes) * 8.0 / 1e6 / float64(stepSec))
++		pkD := pt.PeakTxMbps
++		pkU := pt.PeakRxMbps
++		totalDown += downBytes
++		totalUp += upBytes
++		if pkD > peakDown {
++			peakDown = pkD
++		}
++		if pkU > peakUp {
++			peakUp = pkU
++		}
++		pts = append(pts, store.ClientThroughputPoint{
++			Ts:           pt.Ts,
++			Label:        pt.Label,
++			DownMbps:     downMbps,
++			UpMbps:       upMbps,
++			PeakDownMbps: pkD,
++			PeakUpMbps:   pkU,
++			DownBytes:    downBytes,
++			UpBytes:      upBytes,
++		})
++	}
++	return store.ClientThroughputResponse{
++		OK:             true,
++		Window:         window,
++		StepSec:        stepSec,
++		RetentionDays:  store.RetentionDays,
++		ClientKey:      store.CanonicalClientKey(mac, ip),
++		MAC:            mac,
++		IP:             ip,
++		TotalDownBytes: totalDown,
++		TotalUpBytes:   totalUp,
++		PeakDownMbps:   peakDown,
++		PeakUpMbps:     peakUp,
++		Points:         pts,
++	}, true
++}
 diff --git a/agent/http_middleware.go b/agent/http_middleware.go
 index 09a6969..e98ddf8 100644
 --- a/agent/http_middleware.go
@@ -567,6 +700,88 @@ index 09a6969..e98ddf8 100644
  			if !nonBrowserBearer && !sameOriginSSE && !isSameOrigin(origin, r) {
  				writeAPIError(w, http.StatusForbidden, httpx.CodeForbidden, "cross-origin request blocked")
  				return
+diff --git a/agent/internal/bridge/hydrate.go b/agent/internal/bridge/hydrate.go
+index 524bf12..6668b57 100644
+--- a/agent/internal/bridge/hydrate.go
++++ b/agent/internal/bridge/hydrate.go
+@@ -21,9 +21,10 @@ type Host struct {
+ 	Traffic             *traffic.Collector
+ 	Audit               *traffic.ClientAuditStore
+ 	BaseContext         func() context.Context
+-	SnapshotIPMaps      func() (ipToMac, macToIPv4 map[string]string)
+-	LookupIPToMAC       func(ip string) string
+-	SetSparklines       func(map[string]store.ClientSparkline)
++	SnapshotIPMaps       func() (ipToMac, macToIPv4 map[string]string)
++	LookupIPToMAC        func(ip string) string
++	LookupPortThroughput func(mac, ip, window string, now time.Time) (store.ClientThroughputResponse, bool)
++	SetSparklines        func(map[string]store.ClientSparkline)
+ 	MigrateAliases      func(ctx context.Context) (ipToMac, macToIPv4 map[string]string)
+ 	SyncInitialPolicies func(ctx context.Context)
+ 	SyncInitialSpeeds   func(ctx context.Context)
+diff --git a/agent/internal/bridge/sync.go b/agent/internal/bridge/sync.go
+index a3a3437..f75e6a3 100644
+--- a/agent/internal/bridge/sync.go
++++ b/agent/internal/bridge/sync.go
+@@ -373,6 +373,12 @@ func HandleClientsThroughput(w http.ResponseWriter, r *http.Request, h Host) {
+ 	}
+ 
+ 	now := time.Now().In(cstZone)
++	if h.LookupPortThroughput != nil {
++		if resp, ok := h.LookupPortThroughput(mac, ip, window, now); ok {
++			httpx.WriteJSON(w, resp)
++			return
++		}
++	}
+ 	if h.DB == nil {
+ 		httpx.WriteJSON(w, store.ClientThroughputResponse{
+ 			OK:            true,
+diff --git a/agent/internal/config/site.go b/agent/internal/config/site.go
+index 3f3fd48..32fddbc 100644
+--- a/agent/internal/config/site.go
++++ b/agent/internal/config/site.go
+@@ -44,6 +44,7 @@ type APNode struct {
+ 	Location       string        `json:"location,omitempty"`
+ 	RadioMACPrefix string        `json:"radioMacPrefix,omitempty"`
+ 	UplinkNode     string        `json:"uplinkNode,omitempty"`
++	UplinkPort     string        `json:"uplinkPort,omitempty"`
+ 	UplinkBand     string        `json:"uplinkBand,omitempty"`
+ 	UplinkSSID     string        `json:"uplinkSsid,omitempty"`
+ 	Radios         []APRadioRule `json:"radios,omitempty"`
+@@ -546,6 +547,34 @@ func (s *SiteConfig) APByMAC(mac string) (APNode, bool) {
+ 	return ap, ok
+ }
+ 
++// APUplinkPort returns the router LAN port carrying all traffic for an AP/host node.
++// Uses explicit ap.UplinkPort when set, otherwise falls back to known bridge IDs.
++func (s *SiteConfig) APUplinkPort(mac, ip string) string {
++	if s == nil {
++		return ""
++	}
++	normMAC := normalizeMAC(mac)
++	trimIP := strings.TrimSpace(ip)
++	for _, ap := range s.APNodes {
++		matched := (normMAC != "" && normalizeMAC(ap.MAC) == normMAC) ||
++			(trimIP != "" && strings.TrimSpace(ap.IP) == trimIP)
++		if !matched {
++			continue
++		}
++		if p := strings.ToLower(strings.TrimSpace(ap.UplinkPort)); p != "" {
++			return p
++		}
++		switch ap.ID {
++		case "ap-zte":
++			return "lan3"
++		case "pve-host":
++			return "lan2"
++		}
++		return ""
++	}
++	return ""
++}
++
+ // ClassifyRadioIface maps a wireless interface name using APNodes radio rules.
+ func (s *SiteConfig) ClassifyRadioIface(ifname string) (uplink, band, ssid string, matched bool) {
+ 	if s != nil {
 diff --git a/agent/internal/gateway/direct_conntrack.go b/agent/internal/gateway/direct_conntrack.go
 index 313699b..5782a4c 100644
 --- a/agent/internal/gateway/direct_conntrack.go
@@ -895,6 +1110,73 @@ index ab94754..30fb79b 100644
  		return nil
  	}
  	site := activeSite()
+diff --git a/agent/telemetry.go b/agent/telemetry.go
+index d464054..95945d5 100644
+--- a/agent/telemetry.go
++++ b/agent/telemetry.go
+@@ -180,6 +180,62 @@ func (a *Agent) publishTelemetryLocked() {
+ 		}
+ 	}
+ 	ports := a.readPorts()
++	if len(ports) > 0 {
++		portByID := make(map[string]PortTelemetry, len(ports))
++		for _, p := range ports {
++			portByID[strings.ToLower(p.ID)] = p
++		}
++		var portSpark map[string][2][]float64
++		var portTotals map[string][2]float64
++		if a.sub.portHistory != nil {
++			hist := a.sub.portHistory.Snapshot()
++			portSpark = make(map[string][2][]float64, len(hist.Ports))
++			portTotals = make(map[string][2]float64, len(hist.Ports))
++			for _, s := range hist.Ports {
++				id := strings.ToLower(s.ID)
++				// Gateway TX = node downstream (rx), gateway RX = node upstream (tx)
++				portTotals[id] = [2]float64{
++					round3(float64(s.TotalTxBytes) / 1e9),
++					round3(float64(s.TotalRxBytes) / 1e9),
++				}
++				pts := s.Points
++				if len(pts) > 24 {
++					pts = pts[len(pts)-24:]
++				}
++				rx := make([]float64, len(pts))
++				tx := make([]float64, len(pts))
++				for idx, pt := range pts {
++					rx[idx] = round3(float64(pt.TxBytes) * 8.0 / 1e6 / 300.0)
++					tx[idx] = round3(float64(pt.RxBytes) * 8.0 / 1e6 / 300.0)
++				}
++				portSpark[id] = [2][]float64{rx, tx}
++			}
++		}
++		site := a.siteConfig()
++		for i := range clients {
++			c := &clients[i]
++			portID := site.APUplinkPort(c.MAC, c.IP)
++			if portID == "" {
++				continue
++			}
++			if p, ok := portByID[portID]; ok && p.RatesValid {
++				if p.RxMbps != nil {
++					c.TxMbps = *p.RxMbps
++				}
++				if p.TxMbps != nil {
++					c.RxMbps = *p.TxMbps
++				}
++			}
++			if sp, ok := portSpark[portID]; ok && len(sp[0]) > 0 {
++				c.HistoryRx = sp[0]
++				c.HistoryTx = sp[1]
++			}
++			if tot, ok := portTotals[portID]; ok && (tot[0] > 0 || tot[1] > 0) {
++				c.TotalRxGB = tot[0]
++				c.TotalTxGB = tot[1]
++			}
++		}
++	}
+ 	a.wireless.mu.Lock()
+ 	radios := append([]RadioTelemetry(nil), a.wireless.cachedRadios...)
+ 	a.wireless.mu.Unlock()
 diff --git a/src/components/GenericRouterChassis.tsx b/src/components/GenericRouterChassis.tsx
 new file mode 100644
 index 0000000..4ac2de5
