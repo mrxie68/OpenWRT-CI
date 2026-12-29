@@ -970,6 +970,18 @@ index 0863cb6..4bfc949 100644
  			mount: ovlMount, dev: ovlDev, fs: stringOrDefault(site.StorageMounts.OverlayFS, "ext4"),
  			role: site.StorageMounts.OverlayRole, tempC: nvmeTemp, state: "active",
  		})
+diff --git a/agent/internal/model/telemetry.go b/agent/internal/model/telemetry.go
+index 90e5537..549fb68 100644
+--- a/agent/internal/model/telemetry.go
++++ b/agent/internal/model/telemetry.go
+@@ -186,6 +186,7 @@ type ClientTelemetry struct {
+ 	TotalTxGB     float64   `json:"totalTxGb"`
+ 	UptimeSec     int64     `json:"uptimeSec"`
+ 	Conns         int       `json:"conns"`
++	Policy        string    `json:"policy,omitempty"`
+ 	HistoryRx     []float64 `json:"historyRx,omitempty"`
+ 	HistoryTx     []float64 `json:"historyTx,omitempty"`
+ }
 diff --git a/agent/internal/policy/device_kernel.go b/agent/internal/policy/device_kernel.go
 index 0cd5ab6..6926d4c 100644
 --- a/agent/internal/policy/device_kernel.go
@@ -1243,6 +1255,238 @@ index 3e768a2..301f81b 100644
  	if installedRouter {
  		agent.startWorker(func() {
  			for agent.life.ctx.Err() == nil {
+diff --git a/agent/openclash_ac.go b/agent/openclash_ac.go
+new file mode 100644
+index 0000000..89ae023
+--- /dev/null
++++ b/agent/openclash_ac.go
+@@ -0,0 +1,226 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os/exec"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++)
++
++type openclashACState struct {
++	active    bool
++	mode      string // "1" = whitelist, "2" = blacklist
++	whiteIPs  map[string]bool
++	whiteMACs map[string]bool
++	blackIPs  map[string]bool
++	blackMACs map[string]bool
++	loadedAt  time.Time
++}
++
++var (
++	openclashACMu    sync.Mutex
++	openclashACCache openclashACState
++	nftIPv4Re        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
++	nftMACRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5}\b`)
++)
++
++func (s openclashACState) resolve(mac, ip string) string {
++	if !s.active {
++		return ""
++	}
++	m := strings.ToUpper(strings.TrimSpace(mac))
++	p := strings.TrimSpace(ip)
++	switch s.mode {
++	case "1":
++		// Whitelist mode: only listed IP/MAC go through OpenClash ("rule"); others bypass ("direct").
++		if (p != "" && s.whiteIPs[p]) || (m != "" && s.whiteMACs[m]) {
++			return "rule"
++		}
++		return "direct"
++	case "2":
++		// Blacklist mode: listed IP/MAC bypass ("direct"); others go through OpenClash ("rule").
++		if (p != "" && s.blackIPs[p]) || (m != "" && s.blackMACs[m]) {
++			return "direct"
++		}
++		return "rule"
++	default:
++		return "rule"
++	}
++}
++
++func invalidateOpenClashACCache() {
++	openclashACMu.Lock()
++	openclashACCache.loadedAt = time.Time{}
++	openclashACMu.Unlock()
++}
++
++func readOpenClashACCached() openclashACState {
++	openclashACMu.Lock()
++	if !openclashACCache.loadedAt.IsZero() && time.Since(openclashACCache.loadedAt) < 3*time.Second {
++		st := openclashACCache
++		openclashACMu.Unlock()
++		return st
++	}
++	openclashACMu.Unlock()
++
++	st := loadOpenClashACState(context.Background())
++
++	openclashACMu.Lock()
++	openclashACCache = st
++	openclashACMu.Unlock()
++	return st
++}
++
++func loadOpenClashACState(parent context.Context) openclashACState {
++	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
++	defer cancel()
++
++	modeOut, err := exec.CommandContext(ctx, "uci", "-q", "get", "openclash.config.lan_ac_mode").Output()
++	if err != nil {
++		return openclashACState{}
++	}
++	mode := strings.TrimSpace(string(modeOut))
++	if mode != "1" && mode != "2" {
++		return openclashACState{}
++	}
++	st := openclashACState{
++		active:    true,
++		mode:      mode,
++		whiteIPs:  make(map[string]bool),
++		whiteMACs: make(map[string]bool),
++		blackIPs:  make(map[string]bool),
++		blackMACs: make(map[string]bool),
++		loadedAt:  time.Now(),
++	}
++
++	readSet := func(setName string, re *regexp.Regexp, upper bool, dst map[string]bool) bool {
++		out, err := exec.CommandContext(ctx, "nft", "list", "set", "inet", "fw4", setName).Output()
++		if err != nil {
++			return false
++		}
++		for _, tok := range re.FindAllString(string(out), -1) {
++			if upper {
++				tok = strings.ToUpper(tok)
++			}
++			dst[tok] = true
++		}
++		return true
++	}
++
++	readUCI := func(opt string, upper bool, dst map[string]bool) {
++		out, err := exec.CommandContext(ctx, "uci", "-q", "get", "openclash.config."+opt).Output()
++		if err != nil {
++			return
++		}
++		for _, tok := range strings.Fields(string(out)) {
++			if upper {
++				tok = strings.ToUpper(tok)
++			}
++			dst[tok] = true
++		}
++	}
++
++	if !readSet("lan_ac_white_ips", nftIPv4Re, false, st.whiteIPs) {
++		readUCI("lan_ac_white_ips", false, st.whiteIPs)
++	}
++	if !readSet("lan_ac_white_macs", nftMACRe, true, st.whiteMACs) {
++		readUCI("lan_ac_white_macs", true, st.whiteMACs)
++	}
++	if !readSet("lan_ac_black_ips", nftIPv4Re, false, st.blackIPs) {
++		readUCI("lan_ac_black_ips", false, st.blackIPs)
++	}
++	if !readSet("lan_ac_black_macs", nftMACRe, true, st.blackMACs) {
++		readUCI("lan_ac_black_macs", true, st.blackMACs)
++	}
++	return st
++}
++
++func applyOpenClashClientPolicy(parent context.Context, rawMAC, rawIP, policy string) (string, error) {
++	if policy != "rule" && policy != "direct" {
++		return "", errors.New("invalid policy")
++	}
++	var mac, ip string
++	if s := strings.TrimSpace(rawMAC); s != "" {
++		hw, err := net.ParseMAC(s)
++		if err != nil || len(hw) != 6 {
++			return "", errors.New("invalid mac")
++		}
++		mac = strings.ToUpper(hw.String())
++	}
++	if s := strings.TrimSpace(rawIP); s != "" {
++		parsed := net.ParseIP(s)
++		if parsed == nil || parsed.To4() == nil {
++			return "", errors.New("invalid ipv4")
++		}
++		ip = parsed.To4().String()
++	}
++	if mac == "" && ip == "" {
++		return "", errors.New("mac or ip required")
++	}
++
++	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
++	defer cancel()
++
++	modeOut, err := exec.CommandContext(ctx, "uci", "-q", "get", "openclash.config.lan_ac_mode").Output()
++	if err != nil {
++		return "", errors.New("openclash access control not configured")
++	}
++	mode := strings.TrimSpace(string(modeOut))
++	if mode != "1" && mode != "2" {
++		return "", errors.New("openclash lan_ac_mode must be 1 (whitelist) or 2 (blacklist)")
++	}
++
++	openclashACMu.Lock()
++	defer openclashACMu.Unlock()
++
++	updateSet := func(setName, elem string, add bool) error {
++		if elem == "" {
++			return nil
++		}
++		// 1. Live nftables hot-update (zero restart, instant <10ms switch)
++		action := "delete"
++		if add {
++			action = "add"
++		}
++		// Ignore delete error when element is already absent.
++		if err := exec.CommandContext(ctx, "nft", action, "element", "inet", "fw4", setName, "{ "+elem+" }").Run(); err != nil && add {
++			return err
++		}
++		// 2. Persist to UCI so reboot/restart keeps the exact same policy
++		_ = exec.CommandContext(ctx, "uci", "-q", "del_list", "openclash.config."+setName+"="+elem).Run()
++		if add {
++			if err := exec.CommandContext(ctx, "uci", "add_list", "openclash.config."+setName+"="+elem).Run(); err != nil {
++				return err
++			}
++		}
++		return nil
++	}
++
++	if mode == "1" {
++		add := policy == "rule"
++		if err := updateSet("lan_ac_white_ips", ip, add); err != nil {
++			return mode, err
++		}
++		if err := updateSet("lan_ac_white_macs", mac, add); err != nil {
++			return mode, err
++		}
++	} else {
++		add := policy == "direct"
++		if err := updateSet("lan_ac_black_ips", ip, add); err != nil {
++			return mode, err
++		}
++		if err := updateSet("lan_ac_black_macs", mac, add); err != nil {
++			return mode, err
++		}
++	}
++
++	if err := exec.CommandContext(ctx, "uci", "commit", "openclash").Run(); err != nil {
++		return mode, err
++	}
++	openclashACCache.loadedAt = time.Time{}
++	return mode, nil
++}
 diff --git a/agent/router_budget.go b/agent/router_budget.go
 index ab94754..30fb79b 100644
 --- a/agent/router_budget.go
@@ -1256,14 +1500,70 @@ index ab94754..30fb79b 100644
  		return nil
  	}
  	site := activeSite()
+diff --git a/agent/routes_devices.go b/agent/routes_devices.go
+index 8b2a29f..c1acd85 100644
+--- a/agent/routes_devices.go
++++ b/agent/routes_devices.go
+@@ -170,4 +170,44 @@ func (h devicesRoutes) registerStaticDHCP(mux *http.ServeMux, readConfig func(st
+ 		svc := safeops.Service{Name: "dhcp"}
+ 		(opsBridge{a}).stageConfig(w, r, svc, svc, origDhcp, after)
+ 	})
++
++	// Zero-restart OpenClash per-client proxy policy switch (nftables hot-update + UCI persist)
++	mux.HandleFunc("/api/v1/clients/proxy-policy", func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost {
++			writeAPIError(w, http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "method not allowed")
++			return
++		}
++		var body struct {
++			MAC    string `json:"mac"`
++			IP     string `json:"ip"`
++			Policy string `json:"policy"`
++		}
++		if err := decodeJSONBody(w, r, &body, 4096); err != nil {
++			writeDecodeJSONError(w, err, "bad json")
++			return
++		}
++		mode, err := applyOpenClashClientPolicy(r.Context(), body.MAC, body.IP, body.Policy)
++		if err != nil {
++			writeAPIError(w, http.StatusBadRequest, httpx.CodeBadRequest, err.Error())
++			return
++		}
++		label := "智能分流"
++		if body.Policy == "direct" {
++			label = "本地直连"
++		}
++		a.recordAudit("operation", "notice", "切换设备代理分流: "+label, map[string]string{
++			"mac":    strings.ToUpper(strings.TrimSpace(body.MAC)),
++			"ip":     strings.TrimSpace(body.IP),
++			"policy": body.Policy,
++			"mode":   mode,
++			"client": clientIP(r),
++		})
++		writeJSON(w, map[string]any{
++			"ok":     true,
++			"mac":    strings.ToUpper(strings.TrimSpace(body.MAC)),
++			"ip":     strings.TrimSpace(body.IP),
++			"policy": body.Policy,
++			"mode":   mode,
++		})
++	})
+ }
 diff --git a/agent/telemetry.go b/agent/telemetry.go
-index d464054..95945d5 100644
+index d464054..281fe93 100644
 --- a/agent/telemetry.go
 +++ b/agent/telemetry.go
-@@ -180,6 +180,62 @@ func (a *Agent) publishTelemetryLocked() {
+@@ -180,6 +180,69 @@ func (a *Agent) publishTelemetryLocked() {
  		}
  	}
  	ports := a.readPorts()
++	if ac := readOpenClashACCached(); ac.active {
++		for i := range clients {
++			if p := ac.resolve(clients[i].MAC, clients[i].IP); p != "" {
++				clients[i].Policy = p
++			}
++		}
++	}
 +	if len(ports) > 0 {
 +		portByID := make(map[string]PortTelemetry, len(ports))
 +		for _, p := range ports {
@@ -4761,10 +5061,18 @@ index 50fadf5..caab29d 100644
      </div>
    );
 diff --git a/src/engine/normalize/baseSnapshot.ts b/src/engine/normalize/baseSnapshot.ts
-index 9231a7a..c3fdc17 100644
+index 9231a7a..9d2c73d 100644
 --- a/src/engine/normalize/baseSnapshot.ts
 +++ b/src/engine/normalize/baseSnapshot.ts
-@@ -379,10 +379,10 @@ export function defaultPortMeta(
+@@ -245,6 +245,7 @@ export interface LiveTelemetryPayload {
+     totalTxGb?: number;
+     uptimeSec?: number;
+     conns?: number;
++    policy?: string;
+     historyRx?: number[];
+     historyTx?: number[];
+   }>;
+@@ -379,10 +380,10 @@ export function defaultPortMeta(
    peerName?: string,
    wanOnline?: boolean
  ): Pick<EthernetPort, "role" | "label" | "connectedTo" | "zone" | "vlanLabel" | "cableNote"> {
@@ -4777,7 +5085,7 @@ index 9231a7a..c3fdc17 100644
        connectedTo: wanOnline ? tr("上联 WAN (PPPoE)") : undefined,
        zone: "external",
        vlanLabel: "WAN",
-@@ -448,8 +448,8 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
+@@ -448,8 +449,8 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
      wanOnline: false,
      scenario: "normal",
      router: {
@@ -4788,7 +5096,7 @@ index 9231a7a..c3fdc17 100644
        osVersion: "OpenWrt",
        kernelVersion: "",
        gatewayIp: inferGatewayIp(),
-@@ -475,7 +475,7 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
+@@ -475,7 +476,7 @@ export function createLiveBaseSnapshot(): NetworkSnapshot {
        proxyRates: [],
        path: [],
        online: false,
@@ -4797,6 +5105,19 @@ index 9231a7a..c3fdc17 100644
        mode: "direct",
        tunStack: "tproxy / fw4",
        memoryMb: undefined,
+diff --git a/src/engine/normalize/clientsAndPorts.ts b/src/engine/normalize/clientsAndPorts.ts
+index 18144a1..c19e002 100644
+--- a/src/engine/normalize/clientsAndPorts.ts
++++ b/src/engine/normalize/clientsAndPorts.ts
+@@ -319,7 +319,7 @@ export function normalizeClients(
+       totalTxGb: apTotals ? finiteNum(c.totalTxGb) : undefined,
+       historyRx: nextRateHistory(online, rxMbps, sameSample, previous?.online, previous?.historyRx, c.historyRx),
+       historyTx: nextRateHistory(online, txMbps, sameSample, previous?.online, previous?.historyTx, c.historyTx),
+-      policy: "rule",
++      policy: c.policy === "direct" ? "direct" : "rule",
+       topApps: previous?.topApps && previous.topApps.length === 0 ? previous.topApps : [],
+       blockedAdsToday: 0,
+     });
 diff --git a/src/engine/normalize/mergeTelemetry.ts b/src/engine/normalize/mergeTelemetry.ts
 index 8e87f4c..a38afaa 100644
 --- a/src/engine/normalize/mergeTelemetry.ts
@@ -4827,6 +5148,111 @@ index 8e87f4c..a38afaa 100644
        mountPoint: mount,
        filesystem: (typeof d.filesystem === "string" && d.filesystem) || "ext4",
        role: (typeof d.role === "string" && d.role) || device,
+diff --git a/src/features/clients/ClientDetailView.tsx b/src/features/clients/ClientDetailView.tsx
+index 01be076..08f02cd 100644
+--- a/src/features/clients/ClientDetailView.tsx
++++ b/src/features/clients/ClientDetailView.tsx
+@@ -1,5 +1,5 @@
+ import { tr } from "../../i18n/index.ts";
+-import React from "react";
++import React, { useEffect, useState } from "react";
+ import { IconChevronRight as ChevronRight, IconPencil as Pencil } from "../../components/v5/KubaiIcons";
+ import type { ApRadioNode, ClientDevice, NetworkSnapshot } from "../../types/network";
+ import type {
+@@ -220,7 +220,7 @@ function ClientAppsAndLogsSection({
+ function ClientGovernanceSection({
+   client,
+   bandLabel,
+-  policyLabel,
++  policyLabel: _policyLabel,
+   compact,
+   detailPolicySlot,
+   onToggleFixedIp,
+@@ -234,6 +234,40 @@ function ClientGovernanceSection({
+   onToggleFixedIp: (id: string) => void;
+   onOpenTimeline: () => void;
+ }) {
++  const [policyOverride, setPolicyOverride] = useState<"rule" | "direct" | null>(null);
++  const [policyBusy, setPolicyBusy] = useState(false);
++  const [policyErr, setPolicyErr] = useState("");
++
++  useEffect(() => {
++    setPolicyOverride(null);
++    setPolicyErr("");
++  }, [client.mac, client.policy]);
++
++  const handleProxyPolicy = async (mode: "rule" | "direct") => {
++    if (policyBusy || (policyOverride ?? client.policy) === mode) return;
++    setPolicyBusy(true);
++    setPolicyErr("");
++    setPolicyOverride(mode);
++    try {
++      const resp = await fetch("/api/v1/clients/proxy-policy", {
++        method: "POST",
++        credentials: "same-origin",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ mac: client.mac, ip: client.ip, policy: mode }),
++      });
++      const data = await resp.json().catch(() => ({}));
++      if (!resp.ok || data?.ok === false) {
++        setPolicyOverride(null);
++        setPolicyErr(data?.error || tr("切换失败"));
++      }
++    } catch {
++      setPolicyOverride(null);
++      setPolicyErr(tr("网络错误，切换失败"));
++    } finally {
++      setPolicyBusy(false);
++    }
++  };
++
+   return (
+     <div className="grid grid-cols-1 gap-3 lg:grid-cols-12 lg:gap-4">
+       <section className="u5-m-card u5-detail-card flex flex-col p-4 md:border md:border-[var(--u5-hairline)] md:shadow-none lg:col-span-7">
+@@ -255,18 +289,32 @@ function ClientGovernanceSection({
+ 
+         <div className="flex min-h-[44px] items-center justify-between gap-3 border-t border-[var(--u5-hairline)] text-[length:var(--u5-fs-base)]">
+           <span className="text-[var(--u5-ink)]">{tr("代理分流策略")}</span>
+-          <span
+-            className={`text-[length:var(--u5-fs-sm)] font-medium ${
+-              client.policy === "rule"
+-                ? "text-[var(--u5-ink-2)]"
+-                : client.policy === "direct"
+-                  ? "text-[var(--u5-ok)]"
+-                  : "text-[var(--u5-blue)]"
+-            }`}
+-          >
+-            {policyLabel}
+-          </span>
++          <div className="inline-flex rounded-[var(--u5-r-sm)] border border-[var(--u5-hairline)] bg-[var(--u5-subtle)] p-0.5 text-[length:var(--u5-fs-xs)]">
++            {(["rule", "direct"] as const).map((mode) => {
++              const active = (policyOverride ?? client.policy) === mode;
++              return (
++                <button
++                  key={mode}
++                  type="button"
++                  disabled={policyBusy}
++                  onClick={() => void handleProxyPolicy(mode)}
++                  className={`rounded-[6px] px-2.5 py-1 font-medium transition ${
++                    active
++                      ? mode === "rule"
++                        ? "bg-[var(--u5-surface)] text-[var(--u5-blue)] shadow-xs"
++                        : "bg-[var(--u5-surface)] text-[var(--u5-ok)] shadow-xs"
++                      : "text-[var(--u5-ink-3)] hover:text-[var(--u5-ink)]"
++                  } ${policyBusy ? "opacity-60" : "cursor-pointer"}`}
++                >
++                  {mode === "rule" ? tr("智能分流") : tr("本地直连")}
++                </button>
++              );
++            })}
++          </div>
+         </div>
++        {policyErr && (
++          <div className="pb-1.5 text-right text-[length:var(--u5-fs-xs)] text-[var(--u5-err)]">{policyErr}</div>
++        )}
+ 
+         <div className="border-t border-[var(--u5-hairline)]">
+           <DevicePauseControls
 diff --git a/src/features/hardware/HardwarePortsSection.tsx b/src/features/hardware/HardwarePortsSection.tsx
 index d6fcef7..dfefe5d 100644
 --- a/src/features/hardware/HardwarePortsSection.tsx
