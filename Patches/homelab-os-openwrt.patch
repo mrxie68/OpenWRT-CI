@@ -5250,6 +5250,54 @@ index 8e87f4c..ff01699 100644
        clientIp: sourceIp,
        destination: host,
        port: portNum !== undefined ? portNum : 0,
+diff --git a/src/features/clients/ClientDetailMobileShell.tsx b/src/features/clients/ClientDetailMobileShell.tsx
+index f7eac5d..cdbf3a6 100644
+--- a/src/features/clients/ClientDetailMobileShell.tsx
++++ b/src/features/clients/ClientDetailMobileShell.tsx
+@@ -58,11 +58,19 @@ export function ClientDetailMobileShell({
+   onWindowChange,
+ }: ClientDetailMobileShellProps) {
+   const [showMobileDiag, setShowMobileDiag] = useState(false);
++  const [fixedIpOverride, setFixedIpOverride] = useState<boolean | null>(null);
+ 
+   useEffect(() => {
+     setShowMobileDiag(false);
++    setFixedIpOverride(null);
+   }, [client.id]);
+ 
++  useEffect(() => {
++    setFixedIpOverride(null);
++  }, [client.fixedIp]);
++
++  const effectiveFixedIp = fixedIpOverride ?? client.fixedIp;
++
+   const hasTotal = isValidNum(client.totalRxGb) || isValidNum(client.totalTxGb);
+   const totalVal = hasTotal
+     ? (isValidNum(client.totalRxGb) ? client.totalRxGb : 0) + (isValidNum(client.totalTxGb) ? client.totalTxGb : 0)
+@@ -102,7 +110,7 @@ export function ClientDetailMobileShell({
+             <div className="min-w-0 flex-1">
+               <div className="flex items-center gap-2">
+                 {nameButton}
+-                {client.fixedIp && (
++                {effectiveFixedIp && (
+                   <span className="u5-badge bg-[var(--u5-blue-soft)] text-[var(--u5-blue)]">
+                     {tr("固定 IP")}
+                   </span>
+@@ -207,9 +215,12 @@ export function ClientDetailMobileShell({
+             </button>
+             <button
+               type="button"
+-              onClick={() => onToggleFixedIp(client.id)}
++              onClick={() => {
++                setFixedIpOverride(!effectiveFixedIp);
++                onToggleFixedIp(client.id);
++              }}
+               className={`flex flex-col items-center justify-center gap-1.5 rounded-[var(--u5-r-panel)] border py-2.5 text-[length:var(--u5-fs-sm)] font-medium transition active:opacity-80 ${
+-                client.fixedIp
++                effectiveFixedIp
+                   ? "border-[var(--u5-blue)] bg-[var(--u5-selected)] text-[var(--u5-blue)]"
+                   : "border-[var(--u5-border)] bg-[var(--u5-surface)] text-[var(--u5-ink)]"
+               }`}
 diff --git a/src/features/clients/ClientDetailView.tsx b/src/features/clients/ClientDetailView.tsx
 index 01be076..14eb051 100644
 --- a/src/features/clients/ClientDetailView.tsx
