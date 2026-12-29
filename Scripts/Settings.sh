@@ -233,15 +233,11 @@ if uci -q get uhttpd.main >/dev/null 2>&1; then
     uci -q commit uhttpd
 fi
 
-# 精简 OpenClash 刷机备份清单，避免把旧 UI、缓存与过时备份核打包进 sysupgrade.tgz。
+# 精简 OpenClash 刷机备份清单，仅保留配置与自定义规则（固件已预置 clash_meta，定时任务自动更新 Geo 库）。
 if [ -f /lib/upgrade/keep.d/luci-app-openclash ]; then
     cat <<'OCKEEP' > /lib/upgrade/keep.d/luci-app-openclash
 /etc/openclash/config/
 /etc/openclash/custom/
-/etc/openclash/core/clash_meta
-/etc/openclash/GeoIP.dat
-/etc/openclash/GeoSite.dat
-/etc/openclash/Country.mmdb
 OCKEEP
 fi
 exit 0
