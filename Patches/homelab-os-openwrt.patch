@@ -20,7 +20,7 @@ index 6250be2..aa0ad19 100644
  	}
  	site := config.Load(cfg.DataDir)
 diff --git a/agent/collect_clients.go b/agent/collect_clients.go
-index 8621513..7e3e11e 100644
+index 8621513..d8154e5 100644
 --- a/agent/collect_clients.go
 +++ b/agent/collect_clients.go
 @@ -382,14 +382,30 @@ func buildClientsAndIPv4Maps(
@@ -62,6 +62,25 @@ index 8621513..7e3e11e 100644
  			if ap.Online {
  				c.Online = true
  			} else if !neighReachable[mac] && c.Conns == 0 {
+@@ -419,8 +435,16 @@ func buildClientsAndIPv4Maps(
+ 			nextMacToIPv4[mac] = c.IP
+ 		}
+ 		if sp, ok := a.clients.clientSparklines[store.CanonicalClientKey(mac, c.IP)]; ok {
+-			c.HistoryRx = sp.Rx
+-			c.HistoryTx = sp.Tx
++			if len(sp.Rx) > 0 {
++				c.HistoryRx = sp.Rx
++				c.HistoryTx = sp.Tx
++			}
++			if c.TotalRxGB == 0 && sp.TotalRxGB > 0 {
++				c.TotalRxGB = sp.TotalRxGB
++			}
++			if c.TotalTxGB == 0 && sp.TotalTxGB > 0 {
++				c.TotalTxGB = sp.TotalTxGB
++			}
+ 		}
+ 		list = append(list, *c)
+ 	}
 diff --git a/agent/collect_host.go b/agent/collect_host.go
 index 1bf6994..35b248a 100644
 --- a/agent/collect_host.go
@@ -1085,6 +1104,71 @@ index 0cd5ab6..6926d4c 100644
 +	syncECMForPolicy(prev, p, force, installedRouter)
  	return p, nil
  }
+diff --git a/agent/internal/store/queries_rates.go b/agent/internal/store/queries_rates.go
+index b7563d4..5bd66b6 100644
+--- a/agent/internal/store/queries_rates.go
++++ b/agent/internal/store/queries_rates.go
+@@ -231,14 +231,16 @@ func localMidnight(t time.Time, loc *time.Location) time.Time {
+ 	return time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, loc)
+ }
+ 
+-// ClientSparkline holds recent persisted minute-level RX/TX Mbps arrays for UI hydration.
++// ClientSparkline holds recent persisted minute-level RX/TX Mbps arrays and 24h byte totals for UI hydration.
+ type ClientSparkline struct {
+-	Rx []float64
+-	Tx []float64
++	Rx        []float64
++	Tx        []float64
++	TotalRxGB float64
++	TotalTxGB float64
+ }
+ 
+ // QueryRecentClientSparklines returns the last N minutes (capped at 120) of persisted RX/TX Mbps
+-// keyed strictly by canonical client_key (uppercase MAC or "ip:<addr>").
++// plus 24-hour cumulative RX/TX GB keyed strictly by canonical client_key (uppercase MAC or "ip:<addr>").
+ func (s *Store) QueryRecentClientSparklines(ctx context.Context, minutes int, now time.Time) (map[string]ClientSparkline, error) {
+ 	out := make(map[string]ClientSparkline)
+ 	if s == nil || s.metrics == nil || s.metrics.readDB == nil || minutes <= 0 {
+@@ -284,7 +286,38 @@ func (s *Store) QueryRecentClientSparklines(ctx context.Context, minutes int, no
+ 		sp.Rx[idx] = roundMbps(float64(down) * 8.0 / 60.0 / 1e6)
+ 		sp.Tx[idx] = roundMbps(float64(up) * 8.0 / 60.0 / 1e6)
+ 	}
+-	return out, rows.Err()
++	if err := rows.Err(); err != nil {
++		return out, err
++	}
++
++	// Populate 24h cumulative RX/TX GB for every client recorded in SQLite (works even without local Wi-Fi counters).
++	start24h := now.Unix() - 86400
++	tRows, err := s.metrics.readDB.QueryContext(ctx, `
++		SELECT client_key, SUM(proxy_down + direct_down), SUM(proxy_up + direct_up)
++		FROM client_traffic_series
++		WHERE granularity = 60 AND ts >= ?
++		GROUP BY client_key
++	`, start24h)
++	if err == nil {
++		defer tRows.Close()
++		for tRows.Next() {
++			var (
++				key      string
++				down, up int64
++			)
++			if err := tRows.Scan(&key, &down, &up); err != nil {
++				break
++			}
++			if key == "" || (down <= 0 && up <= 0) {
++				continue
++			}
++			sp := out[key]
++			sp.TotalRxGB = roundMbps(float64(down) / 1e9)
++			sp.TotalTxGB = roundMbps(float64(up) / 1e9)
++			out[key] = sp
++		}
++	}
++	return out, nil
+ }
+ 
+ func roundMbps(v float64) float64 {
 diff --git a/agent/main.go b/agent/main.go
 index 3e768a2..301f81b 100644
 --- a/agent/main.go
