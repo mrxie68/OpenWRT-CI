@@ -1509,13 +1509,54 @@ index ab94754..30fb79b 100644
  	}
  	site := activeSite()
 diff --git a/agent/routes_devices.go b/agent/routes_devices.go
-index 8b2a29f..c1acd85 100644
+index 8b2a29f..8cf4447 100644
 --- a/agent/routes_devices.go
 +++ b/agent/routes_devices.go
-@@ -170,4 +170,44 @@ func (h devicesRoutes) registerStaticDHCP(mux *http.ServeMux, readConfig func(st
+@@ -8,6 +8,8 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"net/netip"
++	"os"
++	"os/exec"
+ 	"regexp"
+ 	"slices"
+ 	"sort"
+@@ -168,6 +170,75 @@ func (h devicesRoutes) registerStaticDHCP(mux *http.ServeMux, readConfig func(st
+ 			"client": clientIP(r),
+ 		})
  		svc := safeops.Service{Name: "dhcp"}
- 		(opsBridge{a}).stageConfig(w, r, svc, svc, origDhcp, after)
- 	})
+-		(opsBridge{a}).stageConfig(w, r, svc, svc, origDhcp, after)
++		if configGuardianAlive() {
++			(opsBridge{a}).stageConfig(w, r, svc, svc, origDhcp, after)
++			return
++		}
++		// Fallback when homelab-guardian daemon is not running: apply validated ops directly with rollback.
++		for _, op := range ops {
++			if err := exec.CommandContext(ctx, "uci", op...).Run(); err != nil {
++				_ = exec.CommandContext(ctx, "uci", "revert", "dhcp").Run()
++				log.Printf("dhcp/static: uci %v failed: %v", op, err)
++				writeAPIError(w, http.StatusInternalServerError, httpx.CodeInternalError, "写入 DHCP 配置失败")
++				return
++			}
++		}
++		if err := exec.CommandContext(ctx, "uci", "commit", "dhcp").Run(); err != nil {
++			_ = exec.CommandContext(ctx, "uci", "revert", "dhcp").Run()
++			_ = os.WriteFile("/etc/config/dhcp", origDhcp, 0o644)
++			log.Printf("dhcp/static: uci commit failed: %v", err)
++			writeAPIError(w, http.StatusInternalServerError, httpx.CodeInternalError, "提交 DHCP 配置失败")
++			return
++		}
++		if err := exec.CommandContext(ctx, "/etc/init.d/dnsmasq", "reload").Run(); err != nil {
++			log.Printf("dhcp/static: dnsmasq reload failed: %v", err)
++		}
++		a.publishTelemetryOnce()
++		writeJSON(w, map[string]any{
++			"ok":  true,
++			"mac": mac,
++			"ip":  targetIP,
++			"pin": body.Pin,
++		})
++	})
 +
 +	// Zero-restart OpenClash per-client proxy policy switch (nftables hot-update + UCI persist)
 +	mux.HandleFunc("/api/v1/clients/proxy-policy", func(w http.ResponseWriter, r *http.Request) {
@@ -1555,7 +1596,7 @@ index 8b2a29f..c1acd85 100644
 +			"policy": body.Policy,
 +			"mode":   mode,
 +		})
-+	})
+ 	})
  }
 diff --git a/agent/telemetry.go b/agent/telemetry.go
 index d464054..e983a56 100644
