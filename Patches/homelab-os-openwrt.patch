@@ -1509,7 +1509,7 @@ index ab94754..30fb79b 100644
  	}
  	site := activeSite()
 diff --git a/agent/routes_devices.go b/agent/routes_devices.go
-index 8b2a29f..8cf4447 100644
+index 8b2a29f..e762889 100644
 --- a/agent/routes_devices.go
 +++ b/agent/routes_devices.go
 @@ -8,6 +8,8 @@ import (
@@ -1521,7 +1521,7 @@ index 8b2a29f..8cf4447 100644
  	"regexp"
  	"slices"
  	"sort"
-@@ -168,6 +170,75 @@ func (h devicesRoutes) registerStaticDHCP(mux *http.ServeMux, readConfig func(st
+@@ -168,6 +170,77 @@ func (h devicesRoutes) registerStaticDHCP(mux *http.ServeMux, readConfig func(st
  			"client": clientIP(r),
  		})
  		svc := safeops.Service{Name: "dhcp"}
@@ -1546,10 +1546,12 @@ index 8b2a29f..8cf4447 100644
 +			writeAPIError(w, http.StatusInternalServerError, httpx.CodeInternalError, "提交 DHCP 配置失败")
 +			return
 +		}
-+		if err := exec.CommandContext(ctx, "/etc/init.d/dnsmasq", "reload").Run(); err != nil {
-+			log.Printf("dhcp/static: dnsmasq reload failed: %v", err)
-+		}
-+		a.publishTelemetryOnce()
++		go func() {
++			if err := exec.Command("/etc/init.d/dnsmasq", "reload").Run(); err != nil {
++				log.Printf("dhcp/static: dnsmasq reload failed: %v", err)
++			}
++			a.publishTelemetryOnce()
++		}()
 +		writeJSON(w, map[string]any{
 +			"ok":  true,
 +			"mac": mac,
@@ -5249,7 +5251,7 @@ index 8e87f4c..ff01699 100644
        destination: host,
        port: portNum !== undefined ? portNum : 0,
 diff --git a/src/features/clients/ClientDetailView.tsx b/src/features/clients/ClientDetailView.tsx
-index 01be076..08f02cd 100644
+index 01be076..14eb051 100644
 --- a/src/features/clients/ClientDetailView.tsx
 +++ b/src/features/clients/ClientDetailView.tsx
 @@ -1,5 +1,5 @@
@@ -5268,18 +5270,23 @@ index 01be076..08f02cd 100644
    compact,
    detailPolicySlot,
    onToggleFixedIp,
-@@ -234,6 +234,40 @@ function ClientGovernanceSection({
+@@ -234,6 +234,45 @@ function ClientGovernanceSection({
    onToggleFixedIp: (id: string) => void;
    onOpenTimeline: () => void;
  }) {
 +  const [policyOverride, setPolicyOverride] = useState<"rule" | "direct" | null>(null);
 +  const [policyBusy, setPolicyBusy] = useState(false);
 +  const [policyErr, setPolicyErr] = useState("");
++  const [fixedIpOverride, setFixedIpOverride] = useState<boolean | null>(null);
 +
 +  useEffect(() => {
 +    setPolicyOverride(null);
 +    setPolicyErr("");
 +  }, [client.mac, client.policy]);
++
++  useEffect(() => {
++    setFixedIpOverride(null);
++  }, [client.mac, client.fixedIp]);
 +
 +  const handleProxyPolicy = async (mode: "rule" | "direct") => {
 +    if (policyBusy || (policyOverride ?? client.policy) === mode) return;
@@ -5309,7 +5316,21 @@ index 01be076..08f02cd 100644
    return (
      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12 lg:gap-4">
        <section className="u5-m-card u5-detail-card flex flex-col p-4 md:border md:border-[var(--u5-hairline)] md:shadow-none lg:col-span-7">
-@@ -255,18 +289,32 @@ function ClientGovernanceSection({
+@@ -246,27 +285,44 @@ function ClientGovernanceSection({
+           <div className="flex items-center gap-3">
+             {client.ip && <span className="u5-mono text-[length:var(--u5-fs-sm)] text-[var(--u5-ink-3)]">{client.ip}</span>}
+             <ToggleSwitch
+-              checked={client.fixedIp}
++              checked={fixedIpOverride ?? client.fixedIp}
+               ariaLabel={tr("静态 IP 绑定")}
+-              onChange={() => onToggleFixedIp(client.id)}
++              onChange={() => {
++                setFixedIpOverride(!(fixedIpOverride ?? client.fixedIp));
++                onToggleFixedIp(client.id);
++              }}
+             />
+           </div>
+         </div>
  
          <div className="flex min-h-[44px] items-center justify-between gap-3 border-t border-[var(--u5-hairline)] text-[length:var(--u5-fs-base)]">
            <span className="text-[var(--u5-ink)]">{tr("代理分流策略")}</span>
