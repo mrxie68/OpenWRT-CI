@@ -1,8 +1,16 @@
 diff --git a/agent/agent.go b/agent/agent.go
-index 6250be2..aa0ad19 100644
+index 6250be2..338edc1 100644
 --- a/agent/agent.go
 +++ b/agent/agent.go
-@@ -256,7 +256,15 @@ type prevPortState struct {
+@@ -192,6 +192,7 @@ type agentTelemetryCaches struct {
+ type agentWirelessState struct {
+ 	mu              sync.Mutex
+ 	apClients       map[string]apClientInfo
++	apLastKnown     map[string]apClientInfo
+ 	apLastOk        time.Time
+ 	apFailures      failureStreak
+ 	radiosMu        sync.Mutex
+@@ -256,7 +257,15 @@ type prevPortState struct {
  func NewAgent(cfg Config) *Agent {
  	dockerTransport := &http.Transport{
  		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -20,10 +28,56 @@ index 6250be2..aa0ad19 100644
  	}
  	site := config.Load(cfg.DataDir)
 diff --git a/agent/collect_clients.go b/agent/collect_clients.go
-index 8621513..d8154e5 100644
+index 8621513..c860e27 100644
 --- a/agent/collect_clients.go
 +++ b/agent/collect_clients.go
-@@ -382,14 +382,30 @@ func buildClientsAndIPv4Maps(
+@@ -54,6 +54,25 @@ func (a *Agent) readClients(connsByIP map[string]int) []ClientTelemetry {
+ 	bestByIP := selectBestClientsByIP(byMAC, apSnapshot, hasDhcpLease, neighReachable, neighFailed)
+ 
+ 	list, nextIPToName, nextIPToMac, nextMacToIPv4 := buildClientsAndIPv4Maps(a, byMAC, bestByIP, apSnapshot, neighReachable)
++	lastKnownAP := snapshotLastKnownAPClients(a)
++	site := a.siteConfig()
++	for i := range list {
++		c := &list[i]
++		if _, live := apSnapshot[c.MAC]; live {
++			continue
++		}
++		if _, isAP := site.APByMAC(c.MAC); isAP {
++			continue
++		}
++		if last, ok := lastKnownAP[c.MAC]; ok {
++			c.UplinkNode = last.UplinkNode
++			c.Band = last.Band
++			c.SSID = last.SSID
++		} else if !c.Online && c.Band == "wired" && !site.IsInfraMAC(c.MAC) {
++			c.Band = ""
++			c.SSID = "离线"
++		}
++	}
+ 	populateRouterLocalIPs(nextIPToName, a.siteConfig().RouterDisplayName())
+ 	applyIPv6NeighborsAndSwap(a, byMAC, nextIPToName, nextIPToMac, nextMacToIPv4, nextIPConflicts)
+ 
+@@ -79,6 +98,19 @@ func snapshotAPClients(a *Agent) map[string]apClientInfo {
+ 	return apSnapshot
+ }
+ 
++func snapshotLastKnownAPClients(a *Agent) map[string]apClientInfo {
++	a.wireless.mu.Lock()
++	defer a.wireless.mu.Unlock()
++	if len(a.wireless.apLastKnown) == 0 {
++		return nil
++	}
++	out := make(map[string]apClientInfo, len(a.wireless.apLastKnown))
++	for k, v := range a.wireless.apLastKnown {
++		out[k] = v
++	}
++	return out
++}
++
+ func readDHCPLeases(
+ 	staticMACs map[string]string,
+ 	apSnapshot map[string]apClientInfo,
+@@ -382,14 +414,30 @@ func buildClientsAndIPv4Maps(
  			c.UplinkNode = ap.UplinkNode
  			c.Band = ap.Band
  			c.SSID = ap.SSID
@@ -62,7 +116,7 @@ index 8621513..d8154e5 100644
  			if ap.Online {
  				c.Online = true
  			} else if !neighReachable[mac] && c.Conns == 0 {
-@@ -419,8 +435,16 @@ func buildClientsAndIPv4Maps(
+@@ -419,8 +467,16 @@ func buildClientsAndIPv4Maps(
  			nextMacToIPv4[mac] = c.IP
  		}
  		if sp, ok := a.clients.clientSparklines[store.CanonicalClientKey(mac, c.IP)]; ok {
@@ -204,10 +258,10 @@ index a2bba44..79a42e1 100644
  		}
 diff --git a/agent/collect_zte_ap.go b/agent/collect_zte_ap.go
 new file mode 100644
-index 0000000..106c57c
+index 0000000..88ae562
 --- /dev/null
 +++ b/agent/collect_zte_ap.go
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,363 @@
 +package main
 +
 +import (
@@ -499,6 +553,14 @@ index 0000000..106c57c
 +
 +	a.wireless.mu.Lock()
 +	a.wireless.apClients = next
++	if a.wireless.apLastKnown == nil {
++		a.wireless.apLastKnown = make(map[string]apClientInfo, len(next))
++	}
++	for mac, info := range next {
++		if info.Band == "5g" || info.Band == "2.4g" {
++			a.wireless.apLastKnown[mac] = info
++		}
++	}
 +	a.wireless.mu.Unlock()
 +	log.Printf("zte-ap: synced %d wireless clients (5G=%d, 2.4G=%d)", count5g+count24g, count5g, count24g)
 +	return nil
