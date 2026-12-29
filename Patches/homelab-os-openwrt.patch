@@ -4800,6 +4800,24 @@ index 4657a1e..be61d12 100644
    const orientKey = narrow ? "hl-topo-orient-m" : "hl-topo-orient";
    const [orientation, setOrientation] = useState<"horizontal" | "vertical">(() => {
      const saved = readStored(orientKey);
+diff --git a/src/components/v5/AuthGate.tsx b/src/components/v5/AuthGate.tsx
+index 3dea4d8..46f3be9 100644
+--- a/src/components/v5/AuthGate.tsx
++++ b/src/components/v5/AuthGate.tsx
+@@ -106,6 +106,13 @@ export function AuthGate({ onUnlocked }: AuthGateProps) {
+               className="pointer-events-none absolute right-4 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin rounded-full border-2 border-[var(--u5-ink-3)]/30 border-t-[var(--u5-blue)]"
+             />
+           )}
++          <button
++            type="submit"
++            disabled={submitting || !password}
++            className="mt-3 flex h-11 w-full cursor-pointer items-center justify-center rounded-full bg-[var(--u5-blue)] text-[length:var(--u5-fs-md)] font-medium text-white shadow-[0_2px_10px_rgba(37,99,235,0.22)] transition-all hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45"
++          >
++            {submitting ? tr("正在登录…") : tr("确认登录")}
++          </button>
+         </form>
+         <div className="mt-3 h-5 text-center text-[length:var(--u5-fs-sm)] font-medium text-[var(--u5-bad)]" role="alert">
+           {error}
 diff --git a/src/components/v5/HardwareRadioV5.tsx b/src/components/v5/HardwareRadioV5.tsx
 index e08c3d0..c21b051 100644
 --- a/src/components/v5/HardwareRadioV5.tsx
