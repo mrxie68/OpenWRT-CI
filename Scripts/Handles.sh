@@ -158,3 +158,95 @@ REMOVE_LUCI_MENU_ENTRY "admin/network/diagnostics" "network/diagnostics"
 if [[ "${WRT_CONFIG,,}" == *"wifi-no"* ]]; then
 	REMOVE_LUCI_MENU_ENTRY "admin/network/wireless" "network/wireless"
 fi
+
+# 为 lxinwrt 主题注入持久化壳路由（类 Astro ClientRouter 无刷新切换体验）
+if [ -d "./luci-theme-lxinwrt" ] && [ -f "$GITHUB_WORKSPACE/Patches/lxinwrt-router.js" ]; then
+	LX_ROUTER_SRC="$GITHUB_WORKSPACE/Patches/lxinwrt-router.js"
+	LX_STATIC_DIR=$(find ./luci-theme-lxinwrt -type d -path "*/luci-static/lxinwrt" -print -quit 2>/dev/null || true)
+	LX_HEADER_UT=$(find ./luci-theme-lxinwrt -type f -path "*/themes/lxinwrt/header.ut" -print -quit 2>/dev/null || true)
+
+	if [ -n "$LX_STATIC_DIR" ] && [ -n "$LX_HEADER_UT" ]; then
+		cp -f "$LX_ROUTER_SRC" "$LX_STATIC_DIR/router.js"
+		chmod 0644 "$LX_STATIC_DIR/router.js"
+		python3 - "$LX_HEADER_UT" <<'PYEOF'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    src = f.read()
+
+if "lx-view-transitions" in src:
+    print("lxinwrt router already injected, skip.")
+    sys.exit(0)
+
+if "</head>" not in src:
+    print("WARNING: </head> anchor not found in lxinwrt header.ut, skip router injection.")
+    sys.exit(0)
+
+snippet = """\t\t{% if (!blank_page && !is_login): %}
+\t\t<style id="lx-view-transitions">
+\t\t\t#lx-router-bar {
+\t\t\t\tposition: fixed;
+\t\t\t\ttop: 0;
+\t\t\t\tleft: 0;
+\t\t\t\theight: 2px;
+\t\t\t\twidth: 0%;
+\t\t\t\tbackground: linear-gradient(90deg, #3b82f6, #60a5fa, #38bdf8);
+\t\t\t\tbox-shadow: 0 0 8px rgba(59, 130, 246, 0.55);
+\t\t\t\tz-index: 99999;
+\t\t\t\topacity: 0;
+\t\t\t\tpointer-events: none;
+\t\t\t\ttransition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+\t\t\t}
+\t\t\t#lx-router-bar.is-active { opacity: 1; }
+\t\t\t#lx-router-bar.is-done { opacity: 0; transition: width 120ms ease-out, opacity 220ms ease 80ms; }
+
+\t\t\t#lx-sidebar { view-transition-name: lx-sidebar; }
+\t\t\t.lx-topbar { view-transition-name: lx-topbar; }
+\t\t\t#view { view-transition-name: lx-view; }
+
+\t\t\t::view-transition-old(lx-sidebar),
+\t\t\t::view-transition-new(lx-sidebar),
+\t\t\t::view-transition-old(lx-topbar),
+\t\t\t::view-transition-new(lx-topbar) {
+\t\t\t\tanimation: none;
+\t\t\t}
+\t\t\t::view-transition-old(lx-view) {
+\t\t\t\tanimation: 120ms cubic-bezier(0.4, 0, 1, 1) both lx-vt-out;
+\t\t\t}
+\t\t\t::view-transition-new(lx-view) {
+\t\t\t\tanimation: 200ms cubic-bezier(0, 0, 0.2, 1) 20ms both lx-vt-in;
+\t\t\t}
+\t\t\t.lx-view-enter {
+\t\t\t\tanimation: 220ms cubic-bezier(0.22, 1, 0.36, 1) both lx-vt-in;
+\t\t\t}
+\t\t\t@keyframes lx-vt-out {
+\t\t\t\tfrom { opacity: 1; transform: translateY(0); }
+\t\t\t\tto { opacity: 0; transform: translateY(-6px); }
+\t\t\t}
+\t\t\t@keyframes lx-vt-in {
+\t\t\t\tfrom { opacity: 0; transform: translateY(10px); }
+\t\t\t\tto { opacity: 1; transform: translateY(0); }
+\t\t\t}
+\t\t\t@media (prefers-reduced-motion: reduce) {
+\t\t\t\t::view-transition-old(*),
+\t\t\t\t::view-transition-new(*),
+\t\t\t\t.lx-view-enter { animation: none !important; }
+\t\t\t}
+\t\t</style>
+\t\t<script defer src="{{ media }}/router.js?v={{ assetVer }}"></script>
+\t\t{% endif %}
+\t</head>"""
+
+new_src = src.replace("\t</head>", snippet, 1)
+if new_src == src:
+    new_src = src.replace("</head>", snippet, 1)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(new_src)
+print(f"Injected lxinwrt persistent shell router into {path}")
+PYEOF
+		echo "theme-lxinwrt router has been injected!"
+	else
+		echo "WARNING: lxinwrt static dir or header.ut not found, skip router injection."
+	fi
+fi
