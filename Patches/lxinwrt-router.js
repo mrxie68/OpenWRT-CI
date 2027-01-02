@@ -50,7 +50,14 @@
 		}, 240);
 	}
 
+	function isCurrentPageJsView() {
+		if (!document.getElementById('view')) return false;
+		const ns = window.L && L.env && L.env.nodespec;
+		return !!(ns && ns.action && ns.action.type === 'view');
+	}
+
 	function shouldInterceptLink(a, ev) {
+		if (!isCurrentPageJsView()) return false;
 		if (!a || !a.href) return false;
 		if (ev && (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey)) return false;
 		if (a.hasAttribute('download') || a.hasAttribute('data-no-router')) return false;
