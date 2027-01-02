@@ -170,5 +170,178 @@ exit 0
 EOF
 chmod 0755 "$ROOTFS_DIR/etc/uci-defaults/97-homelab-os"
 
+# LuCI Services -> HomeLab OS control page (start / stop / restart / open web UI)
+mkdir -p \
+  "$ROOTFS_DIR/usr/share/luci/menu.d" \
+  "$ROOTFS_DIR/usr/share/rpcd/acl.d" \
+  "$ROOTFS_DIR/www/luci-static/resources/view"
+
+cat <<'EOF' > "$ROOTFS_DIR/usr/share/luci/menu.d/luci-app-homelab-os.json"
+{
+	"admin/services/homelab-os": {
+		"title": "HomeLab OS",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "homelab-os"
+		},
+		"depends": {
+			"acl": [ "luci-app-homelab-os" ]
+		}
+	}
+}
+EOF
+
+cat <<'EOF' > "$ROOTFS_DIR/usr/share/rpcd/acl.d/luci-app-homelab-os.json"
+{
+	"luci-app-homelab-os": {
+		"description": "Grant access to HomeLab OS service control",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"rc": [ "init" ]
+			}
+		}
+	}
+}
+EOF
+
+cat <<'EOF' > "$ROOTFS_DIR/www/luci-static/resources/view/homelab-os.js"
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+'require poll';
+
+var callServiceList = rpc.declare({
+	object: 'service',
+	method: 'list',
+	params: [ 'name' ],
+	expect: { '': {} }
+});
+
+var callRcInit = rpc.declare({
+	object: 'rc',
+	method: 'init',
+	params: [ 'name', 'action' ],
+	expect: { '': {} }
+});
+
+function parseStatus(res) {
+	var svc = res && res['homelab-agent'];
+	var inst = svc && svc.instances && svc.instances.instance1;
+	var running = !!(inst && inst.running);
+	var pid = inst && inst.pid ? inst.pid : null;
+	return { running: running, pid: pid };
+}
+
+return view.extend({
+	load: function() {
+		return callServiceList('homelab-agent').catch(function() { return {}; });
+	},
+
+	handleAction: function(action, statusEl, btns) {
+		btns.forEach(function(b) { b.disabled = true; });
+		return callRcInit('homelab-agent', action).then(function() {
+			ui.addNotification(null, E('p', {}, _('已发送指令: ') + action), 'info');
+			return new Promise(function(resolve) { setTimeout(resolve, 1200); });
+		}).then(function() {
+			return callServiceList('homelab-agent');
+		}).then(function(res) {
+			this.updateStatus(statusEl, parseStatus(res));
+		}.bind(this)).catch(function(err) {
+			ui.addNotification(null, E('p', {}, _('操作失败: ') + err.message), 'error');
+		}).finally(function() {
+			btns.forEach(function(b) { b.disabled = false; });
+		});
+	},
+
+	updateStatus: function(el, st) {
+		if (!el) return;
+		while (el.firstChild) el.removeChild(el.firstChild);
+		el.appendChild(E('span', {
+			'style': 'display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:' +
+				(st.running ? '#22c55e' : '#94a3b8')
+		}));
+		el.appendChild(E('strong', {
+			'style': 'color:' + (st.running ? '#16a34a' : '#64748b')
+		}, st.running ? _('运行中') : _('已停止')));
+		if (st.running && st.pid) {
+			el.appendChild(E('span', { 'style': 'margin-left:10px;opacity:0.7;font-size:12px;' }, 'PID: ' + st.pid));
+		}
+	},
+
+	render: function(initial) {
+		var self = this;
+		var st = parseStatus(initial);
+		var webUrl = window.location.protocol + '//' + window.location.hostname + ':4180';
+
+		var statusEl = E('div', { 'style': 'display:flex;align-items:center;font-size:14px;' });
+		this.updateStatus(statusEl, st);
+
+		var btns = [];
+		function makeBtn(label, cls, action) {
+			var b = E('button', {
+				'class': 'cbi-button ' + cls,
+				'style': 'margin-right:8px;',
+				'click': function() { self.handleAction(action, statusEl, btns); }
+			}, label);
+			btns.push(b);
+			return b;
+		}
+
+		var openBtn = E('a', {
+			'class': 'cbi-button cbi-button-apply',
+			'href': webUrl,
+			'target': '_blank',
+			'rel': 'noopener noreferrer',
+			'style': 'text-decoration:none;'
+		}, _('打开 HomeLab OS'));
+
+		poll.add(function() {
+			return callServiceList('homelab-agent').then(function(res) {
+				self.updateStatus(statusEl, parseStatus(res));
+			}).catch(function() {});
+		}, 5);
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, _('HomeLab OS')),
+			E('div', { 'class': 'cbi-map-descr' }, _('家庭网络监控与管控面板（端口 4180）')),
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'class': 'cbi-section-node' }, [
+					E('div', { 'class': 'cbi-value' }, [
+						E('label', { 'class': 'cbi-value-title' }, _('运行状态')),
+						E('div', { 'class': 'cbi-value-field' }, [ statusEl ])
+					]),
+					E('div', { 'class': 'cbi-value' }, [
+						E('label', { 'class': 'cbi-value-title' }, _('Web 控制台')),
+						E('div', { 'class': 'cbi-value-field' }, [
+							E('a', { 'href': webUrl, 'target': '_blank', 'rel': 'noopener noreferrer' }, webUrl)
+						])
+					]),
+					E('div', { 'class': 'cbi-value' }, [
+						E('label', { 'class': 'cbi-value-title' }, _('服务控制')),
+						E('div', { 'class': 'cbi-value-field' }, [
+							makeBtn(_('启动'), 'cbi-button-action', 'start'),
+							makeBtn(_('重启'), 'cbi-button-save', 'restart'),
+							makeBtn(_('停止'), 'cbi-button-remove', 'stop'),
+							openBtn
+						])
+					])
+				])
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+EOF
+
 rm -rf "$BUILD_TMP"
 echo "=== HomeLab OS staged cleanly into $ROOTFS_DIR ==="

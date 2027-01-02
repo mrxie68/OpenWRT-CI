@@ -51,7 +51,7 @@ jobs:
     secrets: inherit
     with:
       WRT_CONFIG: ${{matrix.CONFIG}}
-      WRT_THEME: argon
+      WRT_THEME: lxinwrt
       WRT_NAME: OWRT
       WRT_SSID: OWRT
       WRT_WORD: password
